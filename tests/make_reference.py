@@ -4,22 +4,18 @@
 What it does   Reads each text's beginning in one go and its last 20 tokens one by one, and keeps the scores of all words
                after each step. Only the 4 layers are loaded in 32 bits, so even the 9B needs just 5 GB.
 How to run     from rigel's folder: uv run --group test python -m tests.make_reference 0.8B 4B 9B granite
-Changes        Writes the reference files next to this script. Only needed again if the texts or the layers change.
+Changes        Writes the reference files next to this script. Only needed again if the texts, the layers or the numbers in a
+               model change.
 """
 
 import sys
 from pathlib import Path
 
 import numpy as np
-from huggingface_hub.constants import HF_HUB_CACHE
 
-HUB = Path(HF_HUB_CACHE)
-MODELS = {
-    "0.8B": HUB / "models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
-    "4B": HUB / "models--Qwen--Qwen3.5-4B/snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
-    "9B": HUB / "models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
-    "granite": HUB / "models--ibm-granite--granite-4.2-8b/snapshots/a7042144125ce5ae64f89610e8289647fc000b9a",
-}
+from rigel.chat import find
+
+MODELS = {"0.8B": "Qwen/Qwen3.5-0.8B", "4B": "Qwen/Qwen3.5-4B", "9B": "Qwen/Qwen3.5-9B", "granite": "ibm-granite/granite-4.2-8b"}
 LAYERS, WORDS, NEW, LENGTHS = 4, 8192, 20, (301, 77, 8)
 
 
@@ -27,9 +23,10 @@ def need(name: str) -> Path:
     """The folder of a model. A check that asks for one that is not on this Mac is skipped."""
     import pytest
 
-    if not MODELS[name].exists():
-        pytest.skip(f"{MODELS[name].parts[-3]} is not in the Hugging Face cache")
-    return MODELS[name]
+    try:
+        return find(MODELS[name])
+    except FileNotFoundError as error:
+        pytest.skip(str(error))
 
 
 def clip(files: "Files") -> "Files":
@@ -48,8 +45,9 @@ def reference(name: str) -> None:
 
     from rigel.weights import Files
 
-    files = Files(MODELS[name])
-    config = AutoConfig.from_pretrained(MODELS[name]).get_text_config()
+    folder = find(MODELS[name])
+    files = Files(folder)
+    config = AutoConfig.from_pretrained(folder).get_text_config()
     config.num_hidden_layers, config.dtype, config._attn_implementation = LAYERS, torch.float32, "eager"
     if getattr(config, "layer_types", None):
         config.layer_types = config.layer_types[:LAYERS]
