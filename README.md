@@ -93,7 +93,7 @@ This waits until the GPU is free and 12 GB of memory are left, then starts `trai
 
 - The GPU code is written for these models only. It stores their numbers in the order in which the GPU reads them.
 - The GPU picks each token itself. The next step is already waiting when one ends, so the GPU does not have to wait for Python.
-- If several prompts start with the same text, rigel reads that part once. For 16 questions about one 2,000-token document, reading took 0.4 seconds on the Mac Studio instead of 4.6.
+- If several prompts start with the same text, rigel reads that part once. For 16 questions about one 2,000-token document, reading took 0.4 seconds on the Mac Studio instead of 4.6 (`bench/document.py`).
 
 ## Are the answers as good?
 
