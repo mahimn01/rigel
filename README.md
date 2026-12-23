@@ -117,7 +117,7 @@ mlx-lm 0.32.2 can also use float16, the number format of rigel. On the Mac Studi
 
 With 16 texts and one turn each, rigel was 1.9 times as fast on the Mac Studio and 1.5 times on one of GitHub's Macs.
 
-GitHub's Macs are virtual machines with 7 GB of memory. With 32 texts, macOS moved some of it to the disk. That may have slowed mlx-lm more, because it held more.
+GitHub's Macs are virtual machines, and their speed changes from turn to turn. In eight turns, rigel was between 1.4 and 2.1 times as fast. They have only 7 GB of memory. With 32 texts, macOS moved some of it to the disk. That may have slowed mlx-lm more, because it held more.
 
 ## Test it
 
