@@ -25,7 +25,7 @@ cd rigel
 uv run hf download Qwen/Qwen3.5-0.8B
 ```
 
-The last line downloads a model (1.8 GB). rigel itself never downloads anything.
+The last line installs what rigel needs, in the same versions on every Mac. Then it downloads a model (1.8 GB). rigel itself never downloads anything.
 
 ## Use it
 
@@ -95,7 +95,7 @@ This waits until the GPU is free and 12 GB of memory are left, then starts `trai
 
 ## Are the answers as good?
 
-Both programs calculate with 16-bit numbers. That is faster than the usual 32 bits, but less exact. So both were compared with a 32-bit run of the same model, at 256 places in real texts. rigel's first choice for the next token was the same as the 32-bit run's every time. mlx-lm's was a different one 2 or 3 times.
+Both programs calculate with 16-bit numbers. That is faster than 32 bits, but less exact. So both were compared with a 32-bit run of the same model, at 256 places in real texts. rigel's first choice for the next token was the same as the 32-bit run's every time. mlx-lm's was a different one 2 or 3 times.
 
 ## Test it
 
@@ -105,9 +105,11 @@ uv run --group bench rigel run -- python -m bench.speed
 uv run --group bench rigel run --memory 6 -- python -m bench.accuracy --keep /tmp/accuracy
 ```
 
-The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second compares its speed with mlx-lm's, and the third compares both with a 32-bit run.
+The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second compares its speed with mlx-lm's. The third compares both with a 32-bit run and needs a Mac with 16 GB of memory.
 
-So far rigel has only been tested on the Mac above, with macOS 27.2. Its speed settings come from that Mac too. Another chip may do better with others, and `bench/tune.py` looks for them.
+GitHub runs the first line on two of its own Macs each time the code changes. They have M1 chips, one with macOS 15 and one with macOS 26. The Mac at the top of this page has macOS 27.2.
+
+rigel's speed settings come from that one Mac. Another chip may do better with others, and `bench/tune.py` looks for them.
 
 ## License
 

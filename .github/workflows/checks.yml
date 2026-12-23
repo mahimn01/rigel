@@ -1,0 +1,28 @@
+# Runs the README's example and rigel's checks on two of GitHub's Macs (M1 chips, macOS 15 and 26), to see that rigel works on
+# other Macs too. GitHub starts it for every push and every pull request. It changes nothing in the repository.
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv run hf download Qwen/Qwen3.5-0.8B
+      - name: The README's example
+        run: |
+          cat > questions.jsonl <<'END'
+          {"id": 1, "messages": [{"role": "user", "content": "What is the capital of Canada? Answer in one word."}]}
+          {"id": 2, "messages": [{"role": "user", "content": "What is 7 times 8? Only the number."}]}
+          END
+          uv run rigel write --model Qwen/Qwen3.5-0.8B --most 100 < questions.jsonl | tee answers.jsonl
+          grep -q Ottawa answers.jsonl && grep -q 56 answers.jsonl
+      - name: The checks
+        run: tests/run.sh -s -rs
