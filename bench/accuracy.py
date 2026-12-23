@@ -14,6 +14,7 @@ Changes        Writes only into the folder given with --keep (about 300 MB of pr
 """
 
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def reference() -> None:
 
     texts = long_texts(AutoTokenizer.from_pretrained(args.model), args.length + 1)
     torch.set_num_threads(4)
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"  # the threads that load a model can block each other for ever (transformers 5.27.1)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).eval()
     out = np.zeros((TEXTS, len(places), model.config.get_text_config().vocab_size), np.float32)
     with torch.inference_mode():
