@@ -1,0 +1,24 @@
+[project]
+name = "rigel"
+version = "0.1.0"
+description = "Runs small language models fast on a Mac's GPU, many texts at once"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mahimn Patel" }]
+requires-python = ">=3.12,<3.14"
+dependencies = ["numpy", "transformers>=5.24", "jinja2", "huggingface_hub"]
+
+[project.urls]
+Repository = "https://github.com/mahimn01/rigel"
+
+[project.scripts]
+rigel = "rigel.__main__:main"
+
+[dependency-groups]
+test = ["pytest", "torch", "accelerate"]
+bench = ["mlx-lm>=0.32.2", "torch"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
