@@ -1,5 +1,6 @@
 # Runs the README's example and rigel's checks on two of GitHub's Macs (M1 chips, macOS 15 and 26), to see that rigel works on
-# other Macs too. GitHub starts it for every push and every pull request. It changes nothing in the repository.
+# other Macs too. One of them uses the oldest Python that rigel supports, the other the newest. GitHub starts it for every push
+# and every pull request. It changes nothing in the repository.
 name: checks
 on: [push, pull_request]
 permissions:
@@ -9,8 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - { os: macos-15, python: "3.12" }
+          - { os: macos-26, python: "3.14" }
     runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
