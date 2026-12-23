@@ -4,14 +4,12 @@ rigel runs small language models on a Mac's GPU. You give it a list of prompts, 
 
 Here is one job done by rigel and by [mlx-lm](https://github.com/ml-explore/mlx-lm), another program that runs these models on Macs. The job is to write 32 texts of 512 tokens each. A token is a word or a piece of one.
 
-| | Time | Tokens per second | Memory |
+| Mac | mlx-lm | rigel | |
 |---|---|---|---|
-| mlx-lm 0.32.2 | 17.0 s | 961 | 5.0 GB |
-| rigel | 5.7 s | 2,872 | 2.8 GB |
+| Mac Studio with an M1 Max | 9.9 s | 5.8 s | 1.7 times as fast |
+| GitHub's Macs with an M1 | 52 s | 30 s | 1.7 times as fast |
 
-That is three times as fast. The model was Qwen3.5-0.8B, on a Mac Studio with an M1 Max chip (32 GPU cores) and 32 GB of memory. Nothing else was using the GPU. The job came from a research project. There each token is drawn at random from the likely ones, and tokens that a text already contains count for less.
-
-On GitHub's test Macs the gap was smaller. Those are virtual machines with an M1 chip. In six rounds of `bench/speed.py` there, rigel was 1.5 to 2.1 times as fast. You can run the same comparison on your own Mac, see [Test it](#test-it).
+The model was Qwen3.5-0.8B, and both programs ran with their own settings. With other settings or fewer texts, rigel was 1.5 to 1.9 times as fast. The details are [further down](#how-the-speed-was-measured).
 
 ## What you need
 
@@ -94,22 +92,32 @@ This waits until the GPU is free and 12 GB of memory are left, then starts `trai
 ## Why it is fast
 
 - The GPU code is written for these models only. It stores their numbers in the order in which the GPU reads them.
-- The GPU picks each token itself. The next step is already waiting when one ends, so the GPU never has to wait for Python.
-- If several prompts start with the same text, rigel reads that part once. For 16 questions about one 2,000-token document, reading took 0.4 seconds on the M1 Max instead of 4.8.
+- The GPU picks each token itself. The next step is already waiting when one ends, so the GPU does not have to wait for Python.
+- If several prompts start with the same text, rigel reads that part once. For 16 questions about one 2,000-token document, reading took 0.4 seconds on the Mac Studio instead of 4.6.
 
 ## Are the answers as good?
 
 Both programs calculate with 16-bit numbers. That is faster than 32 bits, but less exact. rigel also keeps what it has read in 8 bits, unless you add `--exact`.
 
-To see what this costs, both were compared with a 32-bit run of the same model. At 256 places in real texts, how often was their first choice for the next token a different one?
+To see what this costs, both were compared with a 32-bit run of the same model, at 256 places in four files of Python code. How often was their first choice for the next token a different one?
 
 | | Different first choice |
 |---|---|
-| mlx-lm | 6 to 7 of 256 |
-| rigel | 1 to 3 of 256 |
-| rigel with `--exact` | 0 of 256 |
+| mlx-lm | 2 to 7 of 256 |
+| rigel | 0 to 3 of 256 |
+| rigel with `--exact` (measured on one of GitHub's Macs) | 0 of 256 |
 
-These were close calls. The 32-bit run found the other token at most 9% less likely than its own with mlx-lm, and at most 5% with rigel.
+Most of these were close calls. The 32-bit run found the other token at most 5% less likely than its own with rigel, and at most 25% with mlx-lm.
+
+## How the speed was measured
+
+Each program had at least three turns, and the table at the top shows the middle one. The times leave out loading the model. The Mac Studio did nothing else on its GPU.
+
+mlx-lm 0.32.2 can also use float16, the number format of rigel. On the Mac Studio it then needed 8.9 seconds instead of 9.9, so rigel was 1.5 times as fast.
+
+With 16 texts and one turn each, rigel was 1.9 times as fast on the Mac Studio and 1.5 times on one of GitHub's Macs.
+
+GitHub's Macs are virtual machines with 7 GB of memory. With 32 texts, macOS moved some of it to the disk. That may have slowed mlx-lm more, because it held more.
 
 ## Test it
 
@@ -119,11 +127,11 @@ uv run --group bench rigel run -- python -m bench.speed
 uv run --group bench rigel run --memory 4 -- python -m bench.accuracy --keep /tmp/accuracy
 ```
 
-The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second compares its speed with mlx-lm's. There both take the likeliest token each time, so the job is not quite the one at the top of this page. The third compares both with a 32-bit run and needs 4 GB of free memory.
+The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second does the job at the top of this page, three times with each program. That takes two minutes on the Mac Studio and about ten on an M1. The third compares both with a 32-bit run and needs 4 GB of free memory.
 
-GitHub runs the first line on two of its own Macs each time the code changes. One has macOS 15, the other macOS 26. The Mac Studio at the top of this page has macOS 27.2.
+GitHub runs the first line on two of its own Macs each time the code changes. One has macOS 15, the other macOS 26.
 
-rigel's speed settings come from that Mac Studio. Another chip may do better with others, and `bench/tune.py` looks for them.
+rigel was made on a Mac Studio with an M1 Max chip and macOS 27.2, and its speed settings come from there. Newer chips have not been tried. They may do better with other settings, and `bench/tune.py` looks for them.
 
 ## License
 
