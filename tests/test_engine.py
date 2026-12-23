@@ -47,17 +47,26 @@ def tidy(engine: Engine) -> None:
     assert sorted(engine.free_slots) == list(range(engine.slots)) and sorted(engine.free_pages) == list(range(engine.pages))
 
 
-def nearly_a_tie(engine: Engine, job: Job, one: list[int], other: list[int]) -> bool:
-    """Whether two versions of a text part at a place where each of the two words can win if the scores are off by about 0.01."""
-    n = next(i for i, (a, b) in enumerate(zip(one, other)) if a != b)
-    text, how, drawn = [*job.prompt, *one[:n]], job.how, set()
-    scores = np.array(engine.run([Job(text, asks=after(text, range(WORDS)))])[0].answers)[:, 0]
-    scores[list({*job.counted, *one[:n]})] -= how.penalty
+def near_ties(engine: Engine, job: Job, one: list[int], other: list[int]) -> int:
+    """How often two versions of a text part. Each time both words must be able to win if each score is off by at most 0.01; then
+    the text is written anew from the other version's word on, so that every word of that version is checked in the end."""
+    how, times = job.how, 0
     choice = np.array([(how.temperature, how.top_p, how.top_k, how.penalty, job.seed, 0, 0)], CHOICE)[0]
-    noise = np.random.default_rng(0)
-    for _ in range(300):
-        drawn.add(reference(scores + noise.normal(0, 0.01, WORDS), choice, len(text) - 1))
-    return {one[n], other[n]} <= drawn
+    while one != other:
+        n = next(i for i, (a, b) in enumerate(zip(one, other)) if a != b)
+        text, noise = [*job.prompt, *one[:n]], np.random.default_rng(0)
+        scores = np.array(engine.run([Job(text, asks=after(text, range(WORDS)))])[0].answers)[:, 0]
+        scores[list({*job.counted, *one[:n]})] -= how.penalty
+        drawn = {reference(scores + noise.uniform(-0.01, 0.01, WORDS), choice, len(text) - 1) for _ in range(300)}
+        assert {one[n], other[n]} <= drawn, f"after {n} words: {one[n]} or {other[n]}, but only {drawn} can win"
+        start = other[: n + 1]
+        if job.pause == len(start):
+            start += job.then(start)
+        rest = Job([*job.prompt, *start], len(other) - len(start), how, job.seed, counted=[*job.counted, *start])
+        if job.pause and job.pause > len(start):
+            rest.pause, rest.then = job.pause - len(start), job.then
+        one, times = start + (engine.run([rest])[0].tokens if rest.most else []), times + 1
+    return times
 
 
 @pytest.mark.parametrize("how", [Sampling(), Sampling(1.0, 0.95, 20, 1.5)])
@@ -349,10 +358,10 @@ def test_stopped(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
         again = engine.run(jobs)
     tidy(engine)
     monkeypatch.undo()
-    parted = [(job, a.tokens, b.tokens) for job, a, b in zip(jobs, before, again) if a.tokens != b.tokens]
-    print(f"{len(jobs) - len(parted)} of {len(jobs)} texts identical after two stops")
     assert spoiled == [Engine.REST] * 2 and [(len(r.tokens), r.finish) for r in again] == [(40, "length")] * len(jobs)
-    assert len(parted) <= len(jobs) // 2 and all(nearly_a_tie(engine, *each) for each in parted)  # reading a token and writing it round differently
+    parted = [near_ties(engine, job, a.tokens, b.tokens) for job, a, b in zip(jobs, before, again)]  # reading a token and writing it round differently
+    print(f"{parted.count(0)} of {len(jobs)} texts identical after two stops, {sum(parted)} near ties in the others")
+    assert parted.count(0) >= len(jobs) // 2
 
 
 def test_many_small_pieces(monkeypatch: pytest.MonkeyPatch) -> None:

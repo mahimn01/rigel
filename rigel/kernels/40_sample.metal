@@ -150,7 +150,7 @@ inline int draw(device const float2* scores, int blocks, Choice how, float best,
     const float2 share = select(float2(0), exp((value - first_value) / how.heat), rank < k);
     float2 sum = simd_prefix_inclusive_sum(share);
     sum.y += simd_broadcast(sum.x, 31);
-    const bool2 kept = rank < k && (rank == 0 || sum - share < how.top_p * simd_broadcast(sum.y, 31));
+    const bool2 kept = rank < k && (rank == 0 || how.top_p >= 1 || sum - share < how.top_p * simd_broadcast(sum.y, 31));
     // The noise belongs to the token, not to its rank: two tokens that change places in the ranking then keep their chances.
     const float2 extra = float2(noise(philox(uint4(me.position + 1, 0, 3, token.x / 4), how.seed))[token.x % 4],
                                 noise(philox(uint4(me.position + 1, 0, 3, token.y / 4), how.seed))[token.y % 4]);

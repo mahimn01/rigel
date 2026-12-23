@@ -31,7 +31,7 @@ def reference(scores: np.ndarray, how: np.void, position: int) -> int:
     order = order[: how["top_k"]]
     share = np.exp((scores[order] - scores[order[0]]).astype(np.float64) / how["heat"])
     before = np.cumsum(share) - share
-    keep = before < how["top_p"] * share.sum()
+    keep = (before < how["top_p"] * share.sum()) | (how["top_p"] >= 1)
     if not keep.any():  # not allowed, but it shows what happens when rounding leaves the draw without a hit
         return int(order[0])
     extra = [noise(position + 1, 0, 3, token // 4, key=how["seed"])[token % 4] for token in order[keep]]
@@ -100,22 +100,38 @@ def test_published_vector() -> None:
     assert philox((0, 0, 0, 0), np.zeros(2)) == [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]
 
 
+def drawn(scores: np.ndarray, choices: np.ndarray) -> np.ndarray:
+    """The first token of as many texts as there are choices. They all have the same scores."""
+    n, blocks = len(choices), len(scores) // 64
+    tops = np.full((n, 512), -2e30, np.float32)
+    tops[:, :blocks] = scores.reshape(blocks, 64).max(-1)
+    rows, texts, tape = metal.array(np.stack([np.arange(n), np.zeros(n), np.zeros(n)], 1).astype(np.int32)), metal.empty((n, 2), np.int32), metal.Tape()
+    tape.step(metal.kernel("choose", S_PARTS=1), [metal.array(to_tiles(np.tile(scores, (n, 1)))), metal.array(tops), rows, metal.array(choices), metal.empty((n, blocks * 2), np.uint32), texts], (blocks, 512, 2), groups=n, group=32)
+    metal.submit(tape).wait()
+    return texts.np[:, 1]
+
+
+def test_tiny_chance() -> None:
+    """With top_p 1 nothing is cut off, not even a token whose share is lost when 32-bit numbers are added up (here 4e-8 of the
+    best one's). With the first of these seeds it wins; one in 24 million does that."""
+    scores, choices = np.full(640, -99, np.float32), np.zeros(3, CHOICE)
+    scores[[8, 9]] = 0, -17
+    choices["heat"], choices["top_p"], choices["top_k"], choices["seed"][:, 0] = 1, (1, 0.99, 1), 2, (55333420, 55333420, 1)
+    assert drawn(scores, choices).tolist() == [reference(scores, how, 0) for how in choices] == [9, 8, 8]
+
+
 @pytest.mark.parametrize("top_k, top_p", [(0, 1), (0, 0.5), (0, 0.95), (20, 0.9)])
 def test_frequencies(top_k: int, top_p: float) -> None:
     """8,192 texts draw from the same 2,560 scores. Each token must come up as often as its probability says."""
     n, blocks, heat = 2**13, 40, 1.3
     scores = rng.normal(size=blocks * 64).astype(np.float32) * 3
     scores[70:80] = scores[7]  # also when several are equal
-    tops, choices = np.full((n, 512), -2e30, np.float32), np.zeros(n, CHOICE)
-    tops[:, :blocks] = scores.reshape(blocks, 64).max(-1)
+    choices = np.zeros(n, CHOICE)
     choices["heat"], choices["top_p"], choices["top_k"], choices["seed"][:, 0] = heat, top_p, top_k, np.arange(n)
-    rows, texts, tape = metal.array(np.stack([np.arange(n), np.zeros(n), np.zeros(n)], 1).astype(np.int32)), metal.empty((n, 2), np.int32), metal.Tape()
-    tape.step(metal.kernel("choose", S_PARTS=1), [metal.array(to_tiles(np.tile(scores, (n, 1)))), metal.array(tops), rows, metal.array(choices), metal.empty((n, blocks * 2), np.uint32), texts], (blocks, 512, 2), groups=n, group=32)
-    metal.submit(tape).wait()
     order = np.lexsort((np.arange(len(scores)), -scores))
     share = np.exp(scores[order].astype(np.float64) / heat)[: top_k or None]
     share[np.cumsum(share) - share >= top_p * share.sum()] = 0
-    wanted, got = n * share / share.sum(), np.bincount(texts.np[:, 1], minlength=len(scores))[order]
+    wanted, got = n * share / share.sum(), np.bincount(drawn(scores, choices), minlength=len(scores))[order]
     assert got[np.flatnonzero(share)[-1] + 1 :].sum() == 0  # none of those that top-k and top-p leave out
     often = np.flatnonzero(wanted >= 5)
     off = ((got[often] - wanted[often]) ** 2 / wanted[often]).sum()  # chi-squared: about as large as the number of tokens
