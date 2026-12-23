@@ -1,5 +1,6 @@
 """Checks the queue of `rigel run` with harmless commands and a queue folder of its own: jobs run one after the other,
-a killed job does not block the others, and stopping `rigel run` stops everything it has started. Uses no GPU time."""
+a killed job does not block the others, and stopping `rigel run` stops everything it has started. Also what rigel says
+where it cannot run, or cannot see who uses the GPU. Uses no GPU time."""
 
 import os
 import random
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from rigel import gpu, memory
+from rigel.build import build
 
 RUN = "import signal, sys; from pathlib import Path; from rigel import gpu; signal.signal(signal.SIGINT, signal.default_int_handler); gpu.QUEUE, gpu.PATIENCE, gpu.EVERY = Path(sys.argv[1]), 1, 0.3; sys.exit(gpu.run(sys.argv[2:], need=0, quiet=0, share=True))"
 # The same, but the command waits for the file "go" before it takes its place in the queue, just before it begins
@@ -351,6 +353,25 @@ def test_held_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         for job in (running, *scripts, elsewhere):
             gpu.end(job.pid)
+
+
+def test_virtual_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where macOS does not count GPU time, rigel does not claim that a job was alone."""
+    how = RUN.replace("sys.exit(", "gpu._clients = list; sys.exit(")
+    job = subprocess.run([sys.executable, "-c", how, str(tmp_path), "true"], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    assert job.returncode == 0 and job.stderr.strip().endswith(gpu.UNSEEN)
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    monkeypatch.setattr(gpu, "_clients", list)
+    assert gpu.status().startswith(f"GPU: {gpu.UNSEEN}")
+
+
+@pytest.mark.parametrize("chip, system", [("x86_64", "15.6"), ("arm64", "14.7.1"), ("aarch64", "")])
+def test_wrong_computer(monkeypatch: pytest.MonkeyPatch, chip: str, system: str) -> None:
+    """An older Mac or another computer gets a sentence, not a page of compiler errors."""
+    monkeypatch.setattr("platform.machine", lambda: chip)
+    monkeypatch.setattr("platform.mac_ver", lambda: (system, ("", "", ""), chip))
+    with pytest.raises(RuntimeError, match="Apple chip .* macOS 15"):
+        build()
 
 
 def test_same_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

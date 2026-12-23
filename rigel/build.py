@@ -9,6 +9,7 @@ What it changes: only rigel/_core.dylib.
 from __future__ import annotations
 
 import os
+import platform
 import subprocess
 from pathlib import Path
 
@@ -18,6 +19,8 @@ CORE = HERE / "_core.dylib"
 
 
 def build(force: bool = False) -> Path:
+    if platform.machine() != "arm64" or int(platform.mac_ver()[0].split(".")[0]) < 15:
+        raise RuntimeError("rigel needs a Mac with an Apple chip (M1 or newer) and macOS 15 or newer")
     if force or not CORE.exists() or CORE.stat().st_mtime < SOURCE.stat().st_mtime:
         # Built under a private name first, so a program that starts meanwhile never loads half a file
         part = CORE.with_suffix(f".{os.getpid()}.part")

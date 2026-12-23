@@ -3,6 +3,7 @@
 Why      Two big jobs at once on one GPU both crawl, may push each other out of memory, and spoil every timing. macOS may
          even stop the work of either one with the error "Impacting Interactivity", because the screen has to wait too long.
 How      macOS counts the GPU time of each program, whether it knows rigel or not; `ioreg` shows it without a password.
+         A virtual Mac does not count it. There only other `rigel run` jobs are noticed, and rigel says so.
          turn() starts when (1) no earlier `rigel run` is waiting or running, (2) all other programs together have used
          less than 10% of the GPU for a while, and (3) there is enough memory (see memory.py).
          The parts of macOS that draw the screen are left out. Next to a big job the count makes them look far too large:
@@ -39,6 +40,7 @@ QUEUE = Path.home() / ".cache/rigel/queue"
 IDLE = 0.10  # share of the GPU that others may use while it still counts as free: the screen needs a little
 PATIENCE = 10.0  # seconds that a stopped job has to end by itself
 EVERY = 5.0  # seconds between two looks at what is in the way
+UNSEEN = "this Mac does not show which programs use its GPU"
 TURN = "RIGEL_TURN"  # environment variable that tells everything a job starts which turn it is a part of
 
 
@@ -48,13 +50,17 @@ def _of_macos() -> set[int]:
     return {int(pid) for pid, path in (line.split(None, 1) for line in lines) if path.startswith(("/System/", "/usr/libexec/"))}
 
 
+def _clients() -> list[str]:
+    """What macOS writes down about each program on the GPU, the window server included. Nothing on a virtual Mac."""
+    return subprocess.run(["/usr/sbin/ioreg", "-r", "-c", "AGXDeviceUserClient", "-w0"], capture_output=True, text=True, check=True).stdout.splitlines()
+
+
 def clocks() -> dict[int, float]:
     """Seconds of GPU time that each running program has used since it started, without macOS itself."""
     screen = _of_macos()
-    text = subprocess.run(["/usr/sbin/ioreg", "-r", "-c", "AGXDeviceUserClient", "-w0"], capture_output=True, text=True, check=True).stdout
     out: dict[int, float] = {}
     used = 0.0
-    for line in text.splitlines():
+    for line in _clients():
         if '"AppUsage"' in line:
             used = sum(map(int, re.findall(r'"accumulatedGPUTime"=(\d+)', line))) / 1e9
         elif creator := re.search(r'"IOUserClientCreator" = "pid (\d+),', line):
@@ -322,14 +328,14 @@ def run(command: Sequence[str], *, need: float, quiet: float, share: bool) -> in
             raise
         took, share_of_others = time.perf_counter() - start, others.stop()
         note = "it had the GPU for itself" if share_of_others < 0.03 else f"other programs used {share_of_others:.0%} of the GPU, so its timings are not clean"
-        print(f"{time.strftime('%H:%M:%S')} ended with code {code} after {took:.0f} s; {note}", file=sys.stderr, flush=True)
+        print(f"{time.strftime('%H:%M:%S')} ended with code {code} after {took:.0f} s; {note if _clients() else UNSEEN}", file=sys.stderr, flush=True)
     return code
 
 
 def status() -> str:
     """`rigel status` in words."""
     busy, held = shares(1.0, family(os.getpid())), memory.programs()
-    lines = [f"GPU: others use {sum(busy.values()):.0%}"]
+    lines = [f"GPU: others use {sum(busy.values()):.0%}" if _clients() else f"GPU: {UNSEEN}"]
     for pid in sorted((p for p in busy if busy[p] >= 0.01), key=busy.get, reverse=True):
         now, most = (n / 2**30 for n in held.get(pid, (0, 0)))
         lines.append(f"  {busy[pid]:4.0%}  process {pid}, holds {now:.1f} GB (at most {most:.1f}): {name(pid)}")
