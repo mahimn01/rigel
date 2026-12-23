@@ -5,8 +5,9 @@ What it does   Takes four long texts and asks for the probabilities of the next 
                2. rigel, reading (many tokens at once) and writing (one token at a time),
                3. mlx-lm in bfloat16, as it runs by default.
                Prints how far 2 and 3 are from 1. KL is the usual measure of the difference between two distributions
-               (0 = the same); "flips" is how often the likeliest token is a different one.
-How to run     from rigel's folder: uv run --group bench rigel run --memory 6 -- python -m bench.accuracy --keep SOME_FOLDER
+               (0 = the same); "flips" is how often the likeliest token is a different one, and how much less likely that one is
+               according to 1.
+How to run     from rigel's folder: uv run --group bench rigel run --memory 4 -- python -m bench.accuracy --keep SOME_FOLDER
                The parts run one after the other: --only reference (about a minute of CPU), then --only rigel, --only mlx.
                Long texts: --length 8000 --start 6400 looks only at the places after token 6,400 (5 minutes of CPU).
 Changes        Writes only into the folder given with --keep (about 300 MB of probabilities, can be deleted).
@@ -60,15 +61,15 @@ def reference() -> None:
 
 def report(name: str, got: np.ndarray, start: float) -> None:
     want, texts = np.load(args.keep / "reference.npy", mmap_mode="r"), np.load(args.keep / "texts.npy")
-    kl, off, flips = [], [], []
+    kl, off, gaps = [], [], []
     for i in range(TEXTS):
         for j, place in enumerate(places):
             p, q = log_softmax(want[i, j]), log_softmax(got[i, j])
             kl.append((np.exp(p) * (p - q)).sum())
             off.append(abs(p[texts[i, place + 1]] - q[texts[i, place + 1]]))
-            flips.append(p.argmax() != q.argmax())
+            gaps.append(p.max() - p[q.argmax()])
     print(f"{name:28s} KL mean {np.mean(kl):.2e}, worst {np.max(kl):.2e}   log-probability of the real next token off by {np.mean(off):.4f} on average, {np.max(off):.3f} at most"
-          f"   flips {np.sum(flips)}/{len(flips)}   ({time.perf_counter() - start:.0f} s)")
+          f"   flips {np.count_nonzero(gaps)}/{len(gaps)}, to a token at most {1 - np.exp(-np.max(gaps)):.0%} less likely   ({time.perf_counter() - start:.0f} s)")
 
 
 def rigel() -> None:

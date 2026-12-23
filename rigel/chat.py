@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 
 from . import memory, metal
@@ -60,6 +62,8 @@ class Chat:
         for all of them together; without it, it depends on the free memory how many texts run at the same time.
         history_bits: 8 is faster for long texts, 16 is closer to the exact result. logs: also note the log-probability of
         every written token. template: options for the model's chat template, for example enable_thinking=False."""
+        if find_spec("torch") is None:
+            os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")  # or it says that PyTorch is missing, which rigel does not need
         from transformers import AutoTokenizer
 
         self.folder, self.batch, self.pages, self.template = find(model, revision), batch, pages, template
