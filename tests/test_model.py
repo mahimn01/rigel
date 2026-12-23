@@ -31,9 +31,10 @@ def test_read_and_write(name: str, bits: int, limit: float) -> None:
     answers.wait()
     exact = [want[f"scores{i}"][j].astype(np.float64) for i in range(3) for j in range(NEW)]
     logs = np.array([s[token] - s.max() - np.log(np.exp(s - s.max()).sum()) for s, (_, _, token) in zip(exact, asks)])
-    off, typical = np.sqrt(((answers.answers.np[:, 1] - logs) ** 2).mean()), np.sqrt((logs**2).mean())
-    print(f"{name}, {bits} bits: a log-probability is off by {off:.5f}, that is {off / typical:.6f} of a typical one ({typical:.1f})")
-    assert off < limit / 4 * typical  # the error grows with the distance to the best score: transformers in float16 is off by 0.000375 of it (Granite)
+    gaps, typical = np.abs(answers.answers.np[:, 1] - logs), np.sqrt((logs**2).mean())
+    off = np.sqrt((gaps**2).mean())
+    print(f"{name}, {bits} bits: a log-probability is off by {off:.5f} (at most {gaps.max():.5f}), that is {off / typical:.6f} of a typical one ({typical:.1f})")
+    assert off < limit / 4 * typical and gaps.max() < limit * typical  # the error grows with the distance to the best score: transformers in float16 is off by 0.000375 of it (Granite)
 
     # The beginnings, the first one in two parts, then token by token.
     model.read([(3, 0, 40, 0)]).wait()

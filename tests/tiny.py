@@ -24,7 +24,7 @@ def build(folder: Path, like: Path, ends: list[int] | None = None) -> Path:
     AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(folder)
     for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json", "vocab.json", "merges.txt"):
         if (like / name).exists():
-            shutil.copy(like / name, folder)
+            shutil.copyfile(like / name, folder / name)
     if ends:
         (folder / "generation_config.json").write_text(json.dumps({"eos_token_id": ends}))
     else:
