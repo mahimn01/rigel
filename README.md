@@ -4,12 +4,17 @@ rigel runs small language models on a Mac's GPU. You give it a list of prompts, 
 
 Here is one job done by rigel and by [mlx-lm](https://github.com/ml-explore/mlx-lm), another program that runs these models on Macs. The job is to write 32 texts of 512 tokens each. A token is a word or a piece of one.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img src="docs/speed-light.svg" width="720" alt="Seconds to write 32 texts of 512 tokens each on a Mac Studio with an M1 Max: rigel 5.8, mlx-lm with float16 8.9, mlx-lm 9.9">
+</picture>
+
 | Mac | mlx-lm | rigel | |
 |---|---|---|---|
 | Mac Studio with an M1 Max | 9.9 s | 5.8 s | 1.7 times as fast |
 | GitHub's Macs with an M1 | 52 s | 30 s | 1.7 times as fast |
 
-The model was Qwen3.5-0.8B, and both programs ran with their own settings. With other settings or fewer texts, rigel was 1.5 to 1.9 times as fast. The details are [further down](#how-the-speed-was-measured).
+The model was Qwen3.5-0.8B. In the table, both programs ran with their own settings. The chart also has mlx-lm with float16, the number format that rigel uses, and there rigel was 1.5 times as fast. With fewer texts it was 1.5 to 1.9 times as fast. The details are [further down](#how-the-speed-was-measured).
 
 ## What you need
 
