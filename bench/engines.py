@@ -7,7 +7,7 @@ What it does   Every program gets the same prompts and writes the same number of
                In every round one program runs after the other, each in a process of its own. It loads the model and does the
                job twice, the first time with other prompts. Only the second time counts. The prompts differ so that nothing
                a program has kept from the first time can help it.
-How to run     from rigel's folder: uv run --group bench rigel run -- python -m bench.engines --job write --engines rigel mlx-lm-float16
+How to run     from rigel's folder: uv run --group bench rigel run --alone -- python -m bench.engines --job write --engines rigel mlx-lm-float16
                The other three have to be installed first, as their GitHub pages say. Each needs options of its own:
                  vllm-metal   --vllm-python: the Python of the environment it is installed in
                  llama.cpp    --llama-server, and --gguf: the model in its format. On an M1 Max, F16 was faster than BF16.

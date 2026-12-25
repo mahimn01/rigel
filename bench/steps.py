@@ -2,7 +2,7 @@
 
 What it does   Fills the slots with real texts and times every step of every layer on its own, in bursts of about a
                millisecond, all of them in turn, several rounds, taking the best of each. Adds them up per kind.
-How to run     from rigel's folder: uv run rigel run --memory 3 -- python -m bench.steps --rows 32 --history 4000
+How to run     from rigel's folder: uv run rigel run --alone --memory 3 -- python -m bench.steps --rows 32 --history 4000
 Changes        Nothing on disk. Takes 2-5 GB of memory and one or two seconds of GPU time.
 Read it as     Close to a quiet GPU even when something else is running, because the best bursts slip in between.
 """

@@ -2,7 +2,7 @@
 
 What it does   Fills the slots with real texts, then writes in short bursts, with usual settings for drawing words.
                Prints the speed of reading and writing and the GPU time per step.
-How to run     from rigel's folder: uv run rigel run --memory 3 -- python -m bench.write --rows 32 --history 4000
+How to run     from rigel's folder: uv run rigel run --alone --memory 3 -- python -m bench.write --rows 32 --history 4000
 Changes        Nothing on disk. Takes 2-5 GB of memory and a few seconds of GPU time.
 Read it as     Clean only if nothing else uses the GPU.
 """

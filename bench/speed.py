@@ -3,11 +3,11 @@
 What it does   In every round one program per engine runs, one after the other. Each loads the model and writes all texts twice:
                it always takes the likeliest token, and no text ends early. Only the second time counts, so loading and warming
                up do not. Prints every round, and at the end the middle one of each engine.
-How to run     from rigel's folder: uv run --group bench rigel run -- python -m bench.speed
+How to run     from rigel's folder: uv run --group bench rigel run --alone -- python -m bench.speed
 Changes        Nothing on disk. With the 0.8B model it takes about ten minutes on an M1 and two on an M1 Max.
 Read it as     mlx-lm runs with its own default settings, in bfloat16, the format of the model file. rigel calculates in
                float16. GB is the most memory the program has held; mlx-lm's includes what it keeps in reserve.
-               The times are clean only if nothing else uses the GPU. `rigel run` says at the end whether that was so, but it
+               The times are clean only if nothing else runs. `rigel run --alone` says at the end whether the GPU was free, but it
                cannot tell on a virtual Mac.
 """
 

@@ -3,7 +3,7 @@
 What it does   Loads a model and runs each kind of multiplication through all layers, one after the other, so that the
                weights come from memory as in real use. Tries many shapes (see kernels/10_dense.metal), all of them in
                turn, several rounds, and prints the best of each kind. share() in rigel/model.py is set from this.
-How to run     from rigel's folder: uv run rigel run --memory 3 -- python -m bench.tune --rows 8 32 64
+How to run     from rigel's folder: uv run rigel run --alone --memory 3 -- python -m bench.tune --rows 8 32 64
 Changes        Nothing on disk. Takes 2 GB of memory for the 0.8B model and a few seconds of GPU time.
 """
 

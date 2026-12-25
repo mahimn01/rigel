@@ -3,7 +3,7 @@
 What it does   The document has 2,000 tokens and is a file of Python's own library. Every answer is one token long, so nearly
                all the time is reading. Prints the time with the document read once, and with the document read again for
                every question, both twice.
-How to run     from rigel's folder: uv run rigel run --memory 3 -- python -m bench.document
+How to run     from rigel's folder: uv run rigel run --alone --memory 3 -- python -m bench.document
 Changes        Nothing on disk. Takes about 15 seconds on an M1 Max.
 """
 
