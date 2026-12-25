@@ -355,6 +355,19 @@ def test_held_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             gpu.end(job.pid)
 
 
+@pytest.mark.parametrize("path, draws", [
+    ("/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", True),
+    ("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension", True),
+    ("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU", False),
+    ("/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTEncoderXPCService.xpc/Contents/MacOS/VTEncoderXPCService", False),
+    ("/usr/libexec/cameracaptured", False)])
+def test_what_counts(monkeypatch: pytest.MonkeyPatch, path: str, draws: bool) -> None:
+    """Only the parts of macOS that draw the screen are left out. Safari, videos and the camera count like any other program."""
+    monkeypatch.setattr(gpu.subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 0, f"  7 {path}\n"))
+    monkeypatch.setattr(gpu, "_clients", lambda: ['"AppUsage" = ({"accumulatedGPUTime"=2000000000})', '"IOUserClientCreator" = "pid 7, x"'])
+    assert gpu.clocks() == ({} if draws else {7: 2.0})
+
+
 def test_virtual_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Where macOS does not count GPU time, rigel does not claim that a job was alone."""
     how = RUN.replace("sys.exit(", "gpu._clients = list; sys.exit(")

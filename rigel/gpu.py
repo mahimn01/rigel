@@ -8,6 +8,7 @@ How      macOS counts the GPU time of each program, whether it knows rigel or no
          less than 10% of the GPU for a while, and (3) there is enough memory (see memory.py).
          The parts of macOS that draw the screen are left out. Next to a big job the count makes them look far too large:
          on 23 December 2026 the animated wallpaper read 40%, but freezing it made the job next to it only 2-5% faster.
+         Everything else that comes with macOS counts, such as Safari and the programs that play and pack videos.
 Changes  One small file per waiting or running job in ~/.cache/rigel/queue, removed at its end. It names the processes that
          hold the place: `rigel run` itself and the command it has started. When both have ended, in whatever way, the file
          is a leftover; if only `rigel run` was killed, the next job waits for the command. Whoever looks at the queue or
@@ -42,12 +43,13 @@ PATIENCE = 10.0  # seconds that a stopped job has to end by itself
 EVERY = 5.0  # seconds between two looks at what is in the way
 UNSEEN = "this Mac does not show which programs use its GPU"
 TURN = "RIGEL_TURN"  # environment variable that tells everything a job starts which turn it is a part of
+SCREEN = re.compile(r"/System/.*/(WindowServer|Wallpaper\w*)")  # the parts of macOS that draw the screen
 
 
-def _of_macos() -> set[int]:
-    """The processes that belong to macOS itself, such as the window server and the wallpaper."""
+def _screen() -> set[int]:
+    """The processes that draw the screen."""
     lines = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=True).stdout.splitlines()
-    return {int(pid) for pid, path in (line.split(None, 1) for line in lines) if path.startswith(("/System/", "/usr/libexec/"))}
+    return {int(pid) for pid, path in (line.split(None, 1) for line in lines) if SCREEN.fullmatch(path)}
 
 
 def _clients() -> list[str]:
@@ -56,8 +58,8 @@ def _clients() -> list[str]:
 
 
 def clocks() -> dict[int, float]:
-    """Seconds of GPU time that each running program has used since it started, without macOS itself."""
-    screen = _of_macos()
+    """Seconds of GPU time that each running program has used since it started, without those that draw the screen."""
+    screen = _screen()
     out: dict[int, float] = {}
     used = 0.0
     for line in _clients():
