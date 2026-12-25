@@ -3,12 +3,14 @@
 What it does   Takes four long texts and asks for the probabilities of the next token at many places in them:
                1. transformers in 32-bit on the CPU: the reference,
                2. rigel, reading (many tokens at once) and writing (one token at a time),
-               3. mlx-lm in bfloat16, as it runs by default.
-               Prints how far 2 and 3 are from 1. KL is the usual measure of the difference between two distributions
+               3. mlx-lm in bfloat16, as it runs by default,
+               4. mlx-lm in float16, the format of rigel.
+               Prints how far 2, 3 and 4 are from 1. KL is the usual measure of the difference between two distributions
                (0 = the same); "flips" is how often the likeliest token is a different one, and how much less likely that one is
                according to 1.
 How to run     from rigel's folder: uv run --group bench rigel run --memory 4 -- python -m bench.accuracy --keep SOME_FOLDER
-               The parts run one after the other: --only reference (about a minute of CPU), then --only rigel, --only mlx.
+               The parts run one after the other: --only reference (about a minute of CPU), then --only rigel, --only mlx,
+               --only mlx-float16.
                Long texts: --length 8000 --start 6400 looks only at the places after token 6,400 (5 minutes of CPU).
 Changes        Writes only into the folder given with --keep (about 300 MB of probabilities, can be deleted).
 """
@@ -16,6 +18,7 @@ Changes        Writes only into the folder given with --keep (about 300 MB of pr
 import argparse
 import os
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +32,7 @@ parser.add_argument("--length", type=int, default=1600)
 parser.add_argument("--start", type=int, default=0, help="look only at places after this many tokens")
 parser.add_argument("--every", type=int, default=25, help="look at every n-th place")
 parser.add_argument("--keep", type=Path, required=True)
-parser.add_argument("--only", choices=["reference", "rigel", "mlx"])
+parser.add_argument("--only", choices=["reference", "rigel", "mlx", "mlx-float16"])
 parser.add_argument("--ways", nargs="+", default=["reading", "writing"])
 parser.add_argument("--bits", type=int, default=8, help="how rigel stores the attention history")
 args = parser.parse_args()
@@ -100,12 +103,14 @@ def rigel() -> None:
         report(f"rigel, {args.bits} bits, {way}", np.stack(got, 1), start)
 
 
-def mlx() -> None:
+def mlx(kind: str = "bfloat16") -> None:
     import mlx.core as mx
     from mlx_lm.utils import load_model
 
     texts, start = np.load(args.keep / "texts.npy"), time.perf_counter()
     model, _ = load_model(args.model)
+    if kind == "float16":
+        model.set_dtype(mx.float16)
     cache, got = model.make_cache(), []
     mx.set_cache_limit(2**30)
 
@@ -119,7 +124,7 @@ def mlx() -> None:
     for at in range(args.start, args.length, args.every):
         logits = model(mx.array(texts[:, at : at + args.every]), cache=cache)[:, -1]
         got.append(np.array(logits.astype(mx.float32)))
-    report("mlx-lm bfloat16, reading", np.stack(got, 1), start)
+    report(f"mlx-lm {kind}, reading", np.stack(got, 1), start)
     start, cache, got = time.perf_counter(), model.make_cache(), []
     ahead(cache)
     for at in range(args.start, args.length):
@@ -128,9 +133,9 @@ def mlx() -> None:
             got.append(np.array(logits.astype(mx.float32)))
         elif at % 4 == 0:
             mx.eval(logits, [c.state for c in cache])
-    report("mlx-lm bfloat16, writing", np.stack(got, 1), start)
+    report(f"mlx-lm {kind}, writing", np.stack(got, 1), start)
 
 
-for name, part in (("reference", reference), ("rigel", rigel), ("mlx", mlx)):
+for name, part in (("reference", reference), ("rigel", rigel), ("mlx", mlx), ("mlx-float16", partial(mlx, "float16"))):
     if args.only in (None, name):
         part()

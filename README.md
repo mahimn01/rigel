@@ -139,15 +139,18 @@ This waits until the GPU is free and 12 GB of memory are left, then starts `trai
 
 ## Are the answers as good?
 
-Both programs calculate with 16-bit numbers. That is faster than 32 bits, but less exact. rigel also keeps what it has read in 8 bits, unless you add `--exact`.
+rigel and mlx-lm both calculate with 16-bit numbers. That is faster than 32 bits, but less exact. rigel also keeps what it has read in 8 bits, unless you add `--exact`.
 
 To see what this costs, both were compared with a 32-bit run of the same model, at 256 places in four files of Python code. How often was their first choice for the next token a different one?
 
 | | Different first choice |
 |---|---|
-| mlx-lm | 2 to 7 of 256 |
+| mlx-lm as it comes, in bfloat16 | 2 to 7 of 256 |
+| mlx-lm in float16, as in the comparison above | 0 to 1 of 256 |
 | rigel | 0 to 3 of 256 |
-| rigel with `--exact` (measured on one of GitHub's Macs) | 0 of 256 |
+| rigel with `--exact` | 0 of 256 |
+
+So in float16 the two can't be told apart by their first choices. Comparing the probabilities of all tokens, mlx-lm in float16 was closer to the 32-bit run than rigel, and rigel with `--exact` was the closest.
 
 Most of the different choices were close calls. The 32-bit run found the other token at most 5% less likely than its own with rigel, and at most 25% with mlx-lm in bfloat16.
 
