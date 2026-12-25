@@ -4,8 +4,15 @@ Why      Two big jobs at once on one GPU both crawl, may push each other out of 
          even stop the work of either one with the error "Impacting Interactivity", because the screen has to wait too long.
 How      macOS counts the GPU time of each program, whether it knows rigel or not; `ioreg` shows it without a password.
          A virtual Mac does not count it. There only other `rigel run` jobs are noticed, and rigel says so.
-         turn() starts when (1) no earlier `rigel run` is waiting or running, (2) all other programs together have used
-         less than 10% of the GPU for a while, and (3) there is enough memory (see memory.py).
+         turn() starts when (1) no other `rigel run` that it must not run beside is running or came earlier, (2) all other
+         programs together have used less than 10% of the GPU for a while, and (3) there is enough memory (see memory.py).
+         Jobs that need the GPU run one after the other. A job that does not need it (share) runs beside them and beside others
+         of its kind: for it (2) does not count, but it needs free processor cores. With `alone` nothing else from the queue
+         runs at the same time, for timings.
+         A job that could start but for memory or cores keeps later ones from taking them, so small jobs cannot hold up a big
+         one for ever.
+         No two jobs can wait for each other: one that has the GPU waits for nothing, and one that shares the Mac can, once it
+         runs, only wait for the GPU, when it starts a job that needs it. That one waits for nothing but the GPU.
          The parts of macOS that draw the screen are left out. Next to a big job the count makes them look far too large:
          on 23 December 2026 the animated wallpaper read 40%, but freezing it made the job next to it only 2-5% faster.
          Everything else that comes with macOS counts, such as Safari and the programs that play and pack videos.
@@ -43,6 +50,7 @@ PATIENCE = 10.0  # seconds that a stopped job has to end by itself
 EVERY = 5.0  # seconds between two looks at what is in the way
 UNSEEN = "this Mac does not show which programs use its GPU"
 TURN = "RIGEL_TURN"  # environment variable that tells everything a job starts which turn it is a part of
+CORES = max((os.cpu_count() or 1) - 1, 1)  # for jobs that share the Mac; one is left for the job that has the GPU
 SCREEN = re.compile(r"/System/.*/(WindowServer|Wallpaper\w*)")  # the parts of macOS that draw the screen
 
 
@@ -134,7 +142,7 @@ def _door() -> Iterator[None]:
 
 def _jobs() -> list[dict]:
     """The jobs in the queue, oldest first, each with its file and the processes that still hold its place ("alive").
-    Removes those that nobody holds any more. To be called behind the door, like the next four."""
+    Removes those that nobody holds any more. To be called behind the door, like the next eight."""
     out = []
     for file in sorted(QUEUE.glob("*.json")):
         job = json.loads(file.read_text())
@@ -145,14 +153,65 @@ def _jobs() -> list[dict]:
     return out
 
 
-def _before(mine: Path) -> list[dict]:
-    """The jobs that this one has to wait for: those that are running, and those that came earlier. If a held script has started
-    it, only for other jobs that are running: the script does not end before this one, and the rest wait for the script."""
-    jobs = [job for job in _jobs() if job["file"] != mine]
-    scripts = [pid for job in jobs if job.get("script") for pid in job["alive"]]
-    if scripts and os.getpid() in family(*scripts):
-        return [job for job in jobs if job["running"] and not job.get("script")]
-    return [job for job in jobs if job["running"] or job["file"] < mine]
+def _apart(a: dict, b: dict) -> bool:
+    """Must these two jobs not run at the same time? A job of an older version of rigel counts as one that needs the GPU. While
+    it waits, it even counts as one that must be alone, because it waits until nothing at all is running."""
+    alone = any(job.get("alone") or "share" not in job and not job["running"] for job in (a, b))
+    return alone or not (a.get("share") or b.get("share"))
+
+
+def _others(mine: Path, job: dict) -> list[dict]:
+    """The jobs that count for this one: those that are running, and those that came earlier. What another job or a held script
+    has started must not wait for that, nor for anyone who does: so if another job has started this one, only those count that
+    are running, without scripts. If a held script has, neither the scripts count nor the jobs from elsewhere that wait for them.
+    "theirs": started by a held script. "part": its memory counts as that of the job that has started it, as long as that is there."""
+    jobs = [other for other in _jobs() if other["file"] != mine]
+    scripts, files = [other for other in jobs if other.get("script")], {str(other["file"]) for other in jobs}
+    theirs = family(*(pid for other in scripts for pid in other["alive"])) if scripts else set()
+    for other in jobs:
+        other |= {"theirs": not theirs.isdisjoint(other["alive"]), "part": other.get("inside") in files}
+    if job.get("inside") in files:
+        return [other for other in jobs if other["running"] and not other.get("script")]
+    count = [other for other in jobs if other["running"] or other["file"] < mine]
+    if os.getpid() in theirs:
+        stuck = scripts
+        for other in count:
+            if not (other["running"] or other["theirs"] or other["part"]) and any(_apart(other, first) for first in stuck):
+                stuck = [*stuck, other]
+        count = [other for other in count if other not in stuck]
+    return count
+
+
+def _before(mine: Path, job: dict) -> list[dict]:
+    """The jobs that this one has to wait for."""
+    return [other for other in _others(mine, job) if _apart(job, other)]
+
+
+def _short(mine: Path, job: dict) -> list[str]:
+    """What there is too little of for this job, in words: memory, or processor cores for a job that shares the Mac. What other
+    jobs have asked for and do not use yet counts as taken. So does what an earlier one waits for if nothing else keeps it.
+    A job that another one has started does not ask: the other one has asked for both of them."""
+    if _written(job.get("inside", "")):
+        return []
+    others, out = _others(mine, job), []
+    running = [other for other in others if other["running"]]
+    ahead = [other for other in others if not other["running"] and not any(_apart(other, r) for r in running if not (other["theirs"] and r.get("script")))]
+    if job["need"]:
+        room = memory.left((family(*other["alive"]) if other["running"] else (), other["need"] * 2**30) for other in running + ahead if other.get("need") and not other["part"]) / 2**30
+        if room < job["need"]:
+            out.append(f"memory: {job['need']:g} GB needed, room for {max(room, 0):.1f} GB")
+    if job["share"] and (running or ahead):  # if nothing else is there, waiting would not help
+        free = CORES - sum(other["cores"] for other in running + ahead if other.get("share"))
+        if free < job["cores"]:
+            out.append(f"processor cores: {job['cores']} needed, {max(free, 0)} of {CORES} not promised to other jobs")
+        elif (load := os.getloadavg()[0]) > 2 * CORES:
+            out.append(f"processor cores: {load:.0f} threads want one")
+    return out
+
+
+def _written(file: str) -> bool:
+    """Is this job still in the queue?"""
+    return Path(file).is_file()
 
 
 def _write(file: Path, job: dict) -> None:
@@ -202,23 +261,20 @@ def reserve(pid: int) -> str:
         raise SystemExit(f"process {pid} is not running")
     what = name(pid)
     with _door():
-        if any(job["running"] and pid in job["alive"] for job in _jobs()):
+        if any(job["running"] and not job.get("share") and pid in job["alive"] for job in _jobs()):
             return f"process {pid} holds the GPU already: {what}"
         _write(QUEUE / f"{time.time_ns()}-{pid}.json", {"command": what, "since": time.time(), "running": True, "script": True, "held": [[pid, born]]})
-    return f"later jobs now wait until process {pid} has ended: {what}"
+    return f"later jobs that need the GPU now wait until process {pid} has ended: {what}"
 
 
-def obstacles(need: float, mine: Path, share: bool) -> list[str]:
-    """What stands in the way of starting now, in words. need: GB of memory. share: the GPU need not be free."""
-    out = []
+def obstacles(mine: Path, job: dict) -> list[str]:
+    """What stands in the way of starting this job now, in words."""
     with _door():
-        earlier = _before(mine)
+        earlier, out = _before(mine, job), _short(mine, job)
     if earlier:
-        out.append(f"{len(earlier)} earlier job(s), first: {earlier[0]['command'][:80]}")
-    if need and (room := memory.room() / 2**30) < need:
-        out.append(f"memory: {need:g} GB needed, room for {max(room, 0):.1f} GB")
-    if not share:
-        busy = shares(1.0, family(os.getpid()))
+        out.insert(0, f"{len(earlier)} earlier job(s), first: {earlier[0]['command'][:80]}")
+    if not job["share"]:
+        busy = shares(1.0, family(os.getpid(), *job.get("around", ())))
         if sum(busy.values()) > IDLE:
             top = max(busy, key=busy.get)
             out.append(f"the GPU: {name(top)} (process {top}) uses {busy[top]:.0%} of it")
@@ -226,24 +282,34 @@ def obstacles(need: float, mine: Path, share: bool) -> list[str]:
 
 
 @contextmanager
-def turn(command: str, *, need: float = 0.0, quiet: float = 20.0, share: bool = False) -> Iterator[Callable[[], None]]:
+def turn(command: str, *, need: float = 0.0, quiet: float = 20.0, share: bool = False, alone: bool = False, cores: int = 1) -> Iterator[Callable[[], None]]:
     """Waits until nothing has been in the way for `quiet` seconds, and holds the place in the queue until the end. If
     another process does the work, let it call the function that this returns before it begins: then the place is held until
-    that one has ended, whatever happens to this one. A part of a job that has its turn already does not wait; it holds the
-    job's place, too, as long as it runs."""
+    that one has ended, whatever happens to this one.
+    need: GB of memory. share: the job does not need the GPU and may run beside others; it does not wait for `quiet` either.
+    cores: how many it keeps busy then. alone: nothing else from the queue may run at the same time.
+    A part of a job that has its turn already does not wait; it holds the job's place, too, as long as it runs. Only if a job
+    that shares the Mac starts one that needs the GPU, that one waits for its own turn. The first one must have asked for
+    enough memory for both."""
+    if share and alone:
+        raise ValueError("a job that shares the Mac cannot be alone on it")
     me, before, part = _me(), os.environ.get(TURN), False
-    mine, job = QUEUE / f"{me[2]}-{me[0]}.json", {"command": command, "since": time.time(), "running": False, "held": [me]}
+    mine, job = QUEUE / f"{me[2]}-{me[0]}.json", {"command": command, "since": time.time(), "running": False, "held": [me], "need": need,
+                                                  "share": share, "alone": alone, "cores": min(max(cores, 1), CORES)}
     try:
         with _door():
-            for other in _jobs():
-                if other["running"] and not other.get("script") and (str(other["file"]) == before or os.getpid() in family(*other["alive"])):
-                    mine, part = other["file"], True
-            if part:
+            around = [other for other in _jobs() if other["running"] and not other.get("script") and (str(other["file"]) == before or os.getpid() in family(*other["alive"]))]
+            wide = [other for other in around if not other.get("share")]  # those whose turn includes the GPU
+            if around and alone and not any(other.get("alone") for other in around):
+                raise SystemExit("a job cannot be alone inside one that is not: start the outer one with --alone")
+            if part := bool(wide or around and share):
+                mine = (wide or around)[-1]["file"]
                 _hold(mine, me)
             else:
+                job |= {"inside": str(around[-1]["file"]), "around": [pid for other in around for pid in other["alive"]]} if around else {}
                 _write(mine, job)
         if not part:
-            _wait(mine, job, need, quiet, share)
+            _wait(mine, job, quiet)
         os.environ[TURN] = str(mine)
         yield partial(hold, mine)
     finally:
@@ -258,15 +324,15 @@ def turn(command: str, *, need: float = 0.0, quiet: float = 20.0, share: bool = 
                 os.environ[TURN] = before
 
 
-def _wait(mine: Path, job: dict, need: float, quiet: float, share: bool) -> None:
+def _wait(mine: Path, job: dict, quiet: float) -> None:
     """Returns when it is this job's turn, and says so in the queue."""
     free_since, told = None, None
     while True:
-        found = obstacles(need, mine, share)
+        found = obstacles(mine, job)
         free_since = None if found else free_since or time.monotonic()
-        if free_since and time.monotonic() - free_since >= (0 if share else quiet):
+        if free_since and time.monotonic() - free_since >= (0 if job["share"] else quiet):
             with _door():
-                if not _before(mine):  # once more, because now nobody can come in between
+                if not _before(mine, job) and not _short(mine, job):  # once more, because now nobody can come in between
                     _write(mine, job | {"since": time.time(), "running": True})
                     return
         kinds = [text.split(":")[0] for text in found]
@@ -277,12 +343,15 @@ def _wait(mine: Path, job: dict, need: float, quiet: float, share: bool) -> None
 
 
 class Others:
-    """Measures in the background how much of the GPU other programs use, so that a timing can be judged."""
+    """Measures in the background how much of the GPU other programs use, and notes which other jobs of the queue run, so that
+    a timing can be judged. It can miss a job that is shorter than the time between two looks."""
 
-    def __init__(self, every: float = 5.0) -> None:
+    def __init__(self, every: float) -> None:
         self.every, self.over = every, threading.Event()
         self.thread = threading.Thread(target=self._watch, daemon=True)
         self.first, self.start, self.used = clocks(), time.perf_counter(), {}
+        self.jobs: set[Path] = set()
+        self._look()
         self.thread.start()
 
     def _watch(self) -> None:
@@ -294,6 +363,7 @@ class Others:
         for pid, t in clocks().items():
             if pid not in mine:
                 self.used[pid] = t - self.first.get(pid, 0.0)
+        self.jobs |= {job["file"] for job in queue() if job["running"] and not job.get("script") and not mine & set(job["alive"])}
 
     def stop(self) -> float:
         """The share of the GPU that others have used since the start."""
@@ -303,9 +373,9 @@ class Others:
         return sum(self.used.values()) / (time.perf_counter() - self.start)
 
 
-def run(command: Sequence[str], *, need: float, quiet: float, share: bool) -> int:
+def run(command: Sequence[str], *, need: float, quiet: float, share: bool, alone: bool = False, cores: int = 1) -> int:
     """`rigel run`: waits for its turn, runs the command and says whether it had the GPU for itself."""
-    with turn(" ".join(command), need=need, quiet=quiet, share=share) as hold:
+    with turn(" ".join(command), need=need, quiet=quiet, share=share, alone=alone, cores=cores) as hold:
         print(f"{time.strftime('%H:%M:%S')} starting: {' '.join(command)}", file=sys.stderr, flush=True)
         start, job, stopped = time.perf_counter(), None, 0
 
@@ -320,7 +390,7 @@ def run(command: Sequence[str], *, need: float, quiet: float, share: bool) -> in
                 signal.signal(number, stop)
         try:
             job = subprocess.Popen(command, preexec_fn=hold)  # safe only while this process has no other thread
-            others = Others()
+            others = Others(EVERY)
             if stopped:  # while the job was being started
                 raise SystemExit(128 + stopped)
             code = job.wait()
@@ -329,8 +399,13 @@ def run(command: Sequence[str], *, need: float, quiet: float, share: bool) -> in
                 end(job.pid)
             raise
         took, share_of_others = time.perf_counter() - start, others.stop()
-        note = "it had the GPU for itself" if share_of_others < 0.03 else f"other programs used {share_of_others:.0%} of the GPU, so its timings are not clean"
-        print(f"{time.strftime('%H:%M:%S')} ended with code {code} after {took:.0f} s; {note if _clients() else UNSEEN}", file=sys.stderr, flush=True)
+        notes = [f"ended with code {code} after {took:.0f} s"]
+        if not share:
+            clean = "it had the GPU for itself" if share_of_others < 0.03 else f"other programs used {share_of_others:.0%} of the GPU, so its timings are not clean"
+            notes.append(clean if _clients() else UNSEEN)
+        if others.jobs:
+            notes.append(f"{len(others.jobs)} other job(s) of the queue ran beside it (for timings, use --alone)")
+        print(f"{time.strftime('%H:%M:%S')} " + "; ".join(notes), file=sys.stderr, flush=True)
     return code
 
 
@@ -343,5 +418,6 @@ def status() -> str:
         lines.append(f"  {busy[pid]:4.0%}  process {pid}, holds {now:.1f} GB (at most {most:.1f}): {name(pid)}")
     lines.append(f"Memory: room for a job of {max(memory.room(), 0) / 2**30:.1f} GB beside the programs that are running")
     for job in queue():
-        lines.append(f"{'Running' if job['running'] else 'Waiting'} since {time.strftime('%H:%M', time.localtime(job['since']))}: {job['command'][:110]} (process {job['alive'][0]})")
+        kind = ", alone" if job.get("alone") else ", beside others" if job.get("share") else ""
+        lines.append(f"{'Running' if job['running'] else 'Waiting'} since {time.strftime('%H:%M', time.localtime(job['since']))}{kind}: {job['command'][:110]} (process {job['alive'][0]})")
     return "\n".join(lines)

@@ -15,6 +15,7 @@ import ctypes as C
 import os
 import struct
 import time
+from collections.abc import Collection, Iterable
 from functools import lru_cache
 
 GB = 2**30
@@ -52,13 +53,18 @@ def programs() -> dict[int, tuple[int, int]]:
     return {pid: h for pid in pids[:count] if pid != os.getpid() and (h := held(pid))}
 
 
+def left(promises: Iterable[tuple[Collection[int], float]] = ()) -> int:
+    """Bytes that this program may use in total without taking memory away from others. promises: (processes, bytes) that
+    these processes together may still grow to; what they do not count with yet is taken off, too."""
+    counts = {pid: most if most > BIG else SMALL_SHARE * now for pid, (now, most) in programs().items()}
+    due = sum(max(0.0, size - sum(counts.get(pid, 0) for pid in pids)) for pids, size in promises)
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    return int(min(total - SYSTEM - sum(counts.values()), float(os.environ.get("RIGEL_MOST_GB", "inf")) * GB) - due)
+
+
 def room() -> int:
-    """Bytes that this program may use in total without taking memory away from others. Looked up once a second at most."""
+    """left(), looked up once a second at most."""
     global _last
     if time.monotonic() - _last[0] > 1:
-        others = programs().values()
-        big = sum(most for _, most in others if most > BIG)
-        small = sum(now for now, most in others if most <= BIG)
-        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        _last = time.monotonic(), int(min(total - SYSTEM - big - SMALL_SHARE * small, float(os.environ.get("RIGEL_MOST_GB", "inf")) * GB))
+        _last = time.monotonic(), left()
     return _last[1]

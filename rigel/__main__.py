@@ -5,6 +5,7 @@
   rigel choose --model M --words A B C D < in     how likely is each word after every prompt?
   rigel score  --model M < in                     how likely is the "ending" of every line?
   rigel run --memory 12 -- python train.py        waits until the GPU is free and 12 GB fit, then runs the command
+  rigel run --share --cores 4 -- make test        does not need the GPU: runs beside other jobs when 4 cores are free
   rigel hold 12345                                for a script that runs already: later jobs wait until process 12345 ends
 
 Input and output are JSON, one object per line. A line has a "prompt" (text) or "messages" (a chat), for `score` also an
@@ -44,7 +45,9 @@ def main() -> int:
     turn = kinds.add_parser("run", help="run a command when the GPU is free")
     turn.add_argument("--memory", type=float, default=0, help="GB the command will need")
     turn.add_argument("--quiet", type=float, default=20, help="seconds the GPU must have been free")
-    turn.add_argument("--share", action="store_true", help="do not wait for a free GPU, only for memory and for earlier jobs")
+    turn.add_argument("--share", action="store_true", help="the command does not need the GPU: run it beside other jobs, as soon as its memory and processor cores are free")
+    turn.add_argument("--cores", type=int, default=1, help="with --share: processor cores that the command keeps busy")
+    turn.add_argument("--alone", action="store_true", help="for timings: nothing else from the queue runs at the same time")
     turn.add_argument("command", nargs=argparse.REMAINDER)
     hold = kinds.add_parser("hold", help="later jobs wait until a process that is running already has ended")
     hold.add_argument("pid", type=int, help="its number, for example that of a script that starts one GPU job after the other")
@@ -78,7 +81,9 @@ def main() -> int:
         command = args.command[1:] if args.command[:1] == ["--"] else args.command
         if not command:
             parser.error("rigel run needs a command after --")
-        return gpu.run(command, need=args.memory, quiet=args.quiet, share=args.share)
+        if args.share and args.alone:
+            parser.error("a job that shares the Mac cannot be alone on it: give --share or --alone")
+        return gpu.run(command, need=args.memory, quiet=args.quiet, share=args.share, alone=args.alone, cores=args.cores)
 
     lines = [json.loads(line) for line in sys.stdin if line.strip()]
     lines = [{"prompt": line} if isinstance(line, str) else line for line in lines]

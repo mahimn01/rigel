@@ -1,6 +1,7 @@
-"""Checks the queue of `rigel run` with harmless commands and a queue folder of its own: jobs run one after the other,
-a killed job does not block the others, and stopping `rigel run` stops everything it has started. Also what rigel says
-where it cannot run, or cannot see who uses the GPU. Uses no GPU time."""
+"""Checks the queue of `rigel run` with harmless commands and a queue folder of its own: jobs that need the GPU run one after
+the other, those that do not run beside them, a killed job does not block the others, and stopping `rigel run` stops
+everything it has started. Also what rigel says where it cannot run, or cannot see who uses the GPU. Uses no GPU time, and
+does not look at who else does."""
 
 import os
 import random
@@ -18,9 +19,30 @@ import pytest
 from rigel import gpu, memory
 from rigel.build import build
 
-RUN = "import signal, sys; from pathlib import Path; from rigel import gpu; signal.signal(signal.SIGINT, signal.default_int_handler); gpu.QUEUE, gpu.PATIENCE, gpu.EVERY = Path(sys.argv[1]), 1, 0.3; sys.exit(gpu.run(sys.argv[2:], need=0, quiet=0, share=True))"
+RUN = "import signal, sys; from pathlib import Path; from rigel import gpu; signal.signal(signal.SIGINT, signal.default_int_handler); gpu.QUEUE, gpu.PATIENCE, gpu.EVERY, gpu.shares = Path(sys.argv[1]), 1, 0.3, lambda *_: {}; sys.exit(gpu.run(sys.argv[2:], need=0, quiet=0, share=False))"
+SHARE, ALONE = RUN.replace("share=False", "share=True"), RUN.replace("share=False", "share=False, alone=True")
 # The same, but the command waits for the file "go" before it takes its place in the queue, just before it begins
 LATE = RUN.replace("sys.exit(", "import time; hold = gpu.hold; gpu.hold = lambda file: ((gpu.QUEUE / 'here').touch(), [time.sleep(0.02) for _ in iter((gpu.QUEUE / 'go').exists, True)], hold(file)); sys.exit(")
+
+
+@pytest.fixture(autouse=True)
+def free(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu, "shares", lambda *_: {})
+
+
+@pytest.fixture
+def ten(monkeypatch: pytest.MonkeyPatch) -> dict[int, tuple[int, int]]:
+    """A Mac with 4 cores for jobs that share it and room for 10 GB, on which only the programs in this list use memory."""
+    held: dict[int, tuple[int, int]] = {}
+    monkeypatch.setattr(gpu, "CORES", 4)
+    monkeypatch.setattr(gpu.os, "getloadavg", lambda: (0, 0, 0))
+    monkeypatch.setattr(gpu.os, "sysconf", lambda name: {"SC_PHYS_PAGES": 12 * 2**20, "SC_PAGE_SIZE": 1024}[name])
+    monkeypatch.delenv("RIGEL_MOST_GB", raising=False)
+    monkeypatch.setattr(memory, "programs", lambda: held)
+    return held
+
+
+TEN = "gpu.CORES = 4; gpu.memory.programs = lambda: {}; gpu.os.sysconf = lambda name: {'SC_PHYS_PAGES': 12 * 2**20, 'SC_PAGE_SIZE': 1024}[name]; gpu.os.environ.pop('RIGEL_MOST_GB', 0); gpu.os.getloadavg = lambda: (0, 0, 0); gpu.QUEUE,"  # the same for a job
 
 
 def start(queue: Path, command: str, how: str = RUN) -> subprocess.Popen:
@@ -70,7 +92,7 @@ def test_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int, run
         monkeypatch.setattr(gpu, "obstacles", look_and_come)
     else:
         come()
-    with gpu.turn("mine", quiet=0, share=True):
+    with gpu.turn("mine", quiet=0):
         assert (others[0].poll() is not None) == waits
     others[0].wait()
 
@@ -166,6 +188,285 @@ def test_many(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "clash" not in ran and len(jobs) - killed <= ran.count("job") <= len(jobs) and killed > 10
 
 
+# ---------- Jobs that share the Mac ----------
+
+
+@pytest.mark.parametrize("first, second, together", [(RUN, SHARE, True), (SHARE, RUN, True), (SHARE, SHARE, True), (RUN, RUN, False), (ALONE, SHARE, False),
+                                                     (SHARE, ALONE, False), (ALONE, RUN, False), (RUN, ALONE, False), (ALONE, ALONE, False)],
+                         ids=["gpu share", "share gpu", "share share", "gpu gpu", "alone share", "share alone", "alone gpu", "gpu alone", "alone alone"])
+def test_beside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, second: str, together: bool) -> None:
+    """Which kinds of jobs may run at the same time, and what the first one says about it at its end."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    here, go, came = tmp_path / "here", tmp_path / "go", tmp_path / "came"
+    a = subprocess.Popen([sys.executable, "-c", first, str(gpu.QUEUE), "sh", "-c", f"touch {here}; until [ -e {go} ]; do sleep 0.05; done"], stderr=subprocess.PIPE, text=True, cwd=Path(__file__).parents[1])
+    until(here.exists)
+    b = start(gpu.QUEUE, f"touch {came}; sleep 1", second)
+    until(lambda: came.exists() or len(gpu.queue()) == 2)
+    if together:
+        assert b.wait(15) == 0
+    else:
+        time.sleep(1)
+        assert not came.exists()
+    go.touch()
+    said = a.communicate(timeout=15)[1]
+    assert a.returncode == b.wait(15) == 0 and came.exists() and gpu.queue() == []
+    assert ("1 other job(s) of the queue ran beside it" in said) == together
+
+
+def test_a_later_one_does_not_overtake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job that wants to be alone gets its turn, however many others keep coming: those that come after it wait for it."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    log, go = tmp_path / "log", tmp_path / "go"
+    first = start(gpu.QUEUE, f"echo first >> {log}; until [ -e {go} ]; do sleep 0.05; done", SHARE)
+    until(log.exists)
+    alone = start(gpu.QUEUE, f"echo alone >> {log}", ALONE)
+    until(lambda: len(gpu.queue()) == 2)
+    later = [start(gpu.QUEUE, f"echo later >> {log}", SHARE) for _ in range(3)]
+    until(lambda: len(gpu.queue()) == 5)
+    time.sleep(0.7)
+    assert log.read_text().split() == ["first"]
+    go.touch()
+    assert [job.wait(20) for job in (first, alone, *later)] == [0] * 5 and log.read_text().split() == ["first", "alone"] + ["later"] * 3
+
+
+@pytest.mark.parametrize("what", ["cores", "memory"])
+def test_not_too_many(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    """Jobs that come at the same moment do not all count on the same free cores or the same free memory."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    log, count = tmp_path / "log", tmp_path / "count"
+    count.mkdir()
+    size = "cores=2" if what == "cores" else "need=4"
+    how = SHARE.replace("gpu.QUEUE,", TEN, 1).replace("need=0", "need=0, cores=2" if what == "cores" else "need=4")
+    jobs = [start(gpu.QUEUE, f"mkdir {count}/$$; ls {count} | wc -l >> {log}; sleep 0.5; rmdir {count}/$$", how) for _ in range(6)]
+    assert size in how and [job.wait(60) for job in jobs] == [0] * 6
+    seen = list(map(int, log.read_text().split()))
+    assert len(seen) == 6 and max(seen) == 2
+
+
+@pytest.mark.parametrize("kind", [{"share": True, "cores": 4}, {"share": True, "cores": 1, "need": 8}], ids=["cores", "memory"])
+def test_taken_at_the_last_moment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict, kind: dict) -> None:
+    """If another job takes the cores or the memory after this one has found them free, this one goes on waiting."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    monkeypatch.setattr(gpu, "EVERY", 0.1)
+    look, others = gpu.obstacles, []
+
+    def look_and_come(*how: object) -> list[str]:
+        found = look(*how)
+        if not others:
+            assert found == []
+            others.append(subprocess.Popen(["sleep", "0.5"]))
+            gpu._write(tmp_path / "1-1.json", {"command": "", "since": 0, "running": True, "held": [[others[0].pid, memory.born(others[0].pid)]]} | kind)
+        return found
+
+    monkeypatch.setattr(gpu, "obstacles", look_and_come)
+    with gpu.turn("mine", need=4, share=True):
+        assert others[0].poll() is not None
+    others[0].wait()
+
+
+def test_room_for_an_earlier_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
+    """What an earlier job waits for is kept for it. If another job is in its way anyway, it does not keep the memory from others.
+    A job that needs the GPU takes no cores from those that do not. And one of an older version is not overtaken by any."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    me = [os.getpid(), memory.born(os.getpid())]
+
+    def put(number: int, **job: object) -> Path:
+        gpu._write(tmp_path / f"{number}-1.json", {"command": f"job {number}", "since": 0, "running": False, "held": [me], "need": 0, "share": False, "alone": False, "cores": 1} | job)
+        return tmp_path / f"{number}-1.json"
+
+    mine = {"need": 3, "share": True, "cores": 1}
+    put(1, need=8)
+    assert "room for 2.0 GB" in gpu.obstacles(put(5, **mine), mine)[0]
+    put(0, running=True)  # job 1 has to wait for this one, whatever happens to the memory
+    assert gpu.obstacles(put(5, **mine), mine) == []
+    put(2, share=True, need=4, running=True)  # has started a moment ago and does not use its memory yet
+    assert gpu.obstacles(put(5, **mine), mine) == []  # 10 - 4 = 6
+    big = mine | {"need": 6.5}
+    assert "room for 6.0 GB" in gpu.obstacles(put(5, **big), big)[0]
+    ten[os.getpid()] = 5 * 2**30, 5 * 2**30  # now that job uses more than it has asked for
+    assert "room for 5.0 GB" in gpu.obstacles(put(5, **big), big)[0]
+    wide = mine | {"need": 0, "cores": 3}
+    assert gpu.obstacles(put(5, **wide), wide) == []  # one core for job 2, none for job 0, which has the GPU
+    gpu._write(tmp_path / "3-1.json", {"command": "old", "since": 0, "running": False, "held": [me]})
+    assert "1 earlier job(s), first: old" in gpu.obstacles(put(5, **mine), mine)[0]
+
+
+def test_memory_left(ten: dict) -> None:
+    """What a program counts with is taken off once, and what it was promised only as far as it does not count with it yet."""
+    gb = 2**30
+    assert memory.left() == 10 * gb
+    ten.update({1: (2 * gb, 2 * gb), 2: (1 * gb, 5 * gb)})  # a small one counts with 60% of what it holds now, a big one with the most it ever held
+    assert memory.left() == int(10 * gb - 1.2 * gb - 5 * gb)
+    assert abs(memory.left([({1}, 2 * gb), ({2}, 4 * gb)]) - 3 * gb) < 9  # the first may still grow by 0.8
+    assert abs(memory.left([({1, 2}, 7 * gb), ((), 1 * gb)]) - 2 * gb) < 9
+
+
+def test_gpu_job_inside_a_shared_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job that shares the Mac has no turn on the GPU to give away: what it starts for the GPU waits for the one that has it, but
+    not for those that are still waiting, which may wait for the outer job. What needs no GPU is a part of it as before."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    log, go = tmp_path / "log", tmp_path / "go"
+    inner = lambda how, word: shlex.join([sys.executable, "-c", how, str(gpu.QUEUE), "sh", "-c", f"echo {word} >> {log}"])
+    running = start(gpu.QUEUE, f"echo running >> {log}; until [ -e {go} ]; do sleep 0.05; done; echo over >> {log}")
+    until(log.exists)
+    outer = start(gpu.QUEUE, f"sleep 1; {inner(SHARE, 'part')}; {inner(RUN, 'inner')}; {inner(ALONE, 'never')} || echo refused >> {log}", SHARE)
+    until(lambda: len(gpu.queue()) == 2)
+    alone = start(gpu.QUEUE, f"echo alone >> {log}", ALONE)
+    until(lambda: len(gpu.queue()) == 4)
+    time.sleep(0.7)
+    assert log.read_text().split() == ["running", "part"]
+    go.touch()
+    assert [job.wait(20) for job in (running, outer, alone)] == [0] * 3
+    assert log.read_text().split() == ["running", "part", "over", "inner", "refused", "alone"] and gpu.queue() == []
+
+
+@pytest.mark.parametrize("version", ["new", "old"])
+def test_nobody_waits_in_a_circle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    """A held script wants to be alone, so it waits for a job that shares the Mac. That one starts something for the GPU, which must
+    not wait for the script. The same if the script's job belongs to an older version, which waits for everything that runs."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    log, here, go = tmp_path / "log", tmp_path / "here", tmp_path / "go"
+    inner = shlex.join([sys.executable, "-c", RUN, str(gpu.QUEUE), "sh", "-c", f"echo inner >> {log}"])
+    outer = start(gpu.QUEUE, f"touch {here}; until [ -e {go} ]; do sleep 0.05; done; {inner}", SHARE)
+    until(here.exists)
+    old = "gpu._before = lambda *_: [job for job in gpu._jobs() if job['running'] and not job.get('script')]; gpu._short = lambda *_: []; gpu.QUEUE,"
+    job = shlex.join([sys.executable, "-c", ALONE if version == "new" else RUN.replace("gpu.QUEUE,", old, 1), str(gpu.QUEUE), "sh", "-c", f"echo script >> {log}"])
+    script = subprocess.Popen(["sh", "-c", f"until [ -e {go} ]; do sleep 0.05; done; {job}; true"], stderr=subprocess.DEVNULL, cwd=Path(__file__).parents[1])
+    try:
+        gpu.reserve(script.pid)
+        go.touch()
+        assert outer.wait(20) == script.wait(20) == 0
+        assert sorted(log.read_text().split()) == ["inner", "script"] and gpu.queue() == []
+    finally:
+        for left in (outer, script):
+            gpu.end(left.pid)
+
+
+def test_both_start_something_for_the_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two jobs that share the Mac have asked for 4 of 10 GB each, and both start a job for the GPU that says it needs 7. The memory
+    was promised to the outer ones, so neither waits for the other's; but the two do take turns."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    log, busy, come = tmp_path / "log", tmp_path / "busy", tmp_path / "come"
+    come.mkdir()
+    inner = shlex.join([sys.executable, "-c", RUN.replace("gpu.QUEUE,", TEN, 1).replace("need=0", "need=7"), str(gpu.QUEUE), "sh", "-c",
+                        f"mkdir {busy} || echo clash >> {log}; sleep 0.4; echo inner >> {log}; rmdir {busy}"])
+    how = SHARE.replace("gpu.QUEUE,", TEN, 1).replace("need=0", "need=4")
+    jobs = [start(gpu.QUEUE, f"touch {come}/$$; until [ $(ls {come} | wc -l) = 2 ]; do sleep 0.05; done; {inner}", how) for _ in range(2)]
+    assert [job.wait(20) for job in jobs] == [0, 0] and log.read_text().split() == ["inner"] * 2
+
+
+def test_nested_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
+    """A job that shares the Mac has asked for the memory of what it starts, too, so that counts once. If the outer job is killed,
+    the inner one that still waits is a job like any other: it asks for memory, and others count with it."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    me = [os.getpid(), memory.born(os.getpid())]
+    new = {"command": "", "since": 0, "running": False, "held": [me], "need": 0, "share": False, "alone": False, "cores": 1}
+    outer, inner, later = tmp_path / "1-1.json", tmp_path / "2-1.json", tmp_path / "3-1.json"
+    gpu._write(outer, new | {"running": True, "share": True, "need": 6})
+    gpu._write(inner, new | {"running": True, "need": 5, "inside": str(outer)})
+    small = new | {"share": True, "need": 4}
+    assert gpu.obstacles(later, small) == []
+    big = new | {"need": 8, "inside": str(outer)}
+    assert gpu.obstacles(inner, big) == []
+    outer.unlink()
+    assert gpu.obstacles(later, small) == [] and "room for 5.0 GB" in gpu.obstacles(later, small | {"need": 6})[0]  # 10 - 5
+    gpu._write(later, small | {"running": True})
+    assert "room for 6.0 GB" in gpu.obstacles(inner, big)[0]
+
+
+def test_any_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
+    """Plays 3,000 small queues in which jobs of all kinds, from anywhere, come, start and end in any order. Two jobs that need the
+    GPU never run at once, one that is alone is, promised memory and cores are never more than there are, no job that could
+    start is kept from it by one that came later, and in the end all of them have run: nobody waits in a circle."""
+    rng, jobs, families, seen = random.Random(3), [], {}, {"started": 0, "nested": 0, "held": 0}
+    monkeypatch.setattr(gpu, "_jobs", lambda: [dict(job, alive=[job["pid"]]) for job in jobs])
+    monkeypatch.setattr(gpu, "family", lambda *pids: set().union(*(families[pid] for pid in pids)))
+    monkeypatch.setattr(gpu, "_written", lambda file: any(str(job["file"]) == file for job in jobs))
+
+    def ready(job: dict) -> bool:
+        if job["command"] == "old":  # its version of the rules
+            return not any(other["running"] or other["file"] < job["file"] for other in jobs if other is not job)
+        monkeypatch.setattr(gpu.os, "getpid", lambda: job["pid"])
+        return not job["running"] and not gpu._before(job["file"], job) and not gpu._short(job["file"], job)
+
+    for game in range(3000):
+        jobs.clear()
+        families.clear()
+        coming, number = rng.randint(3, 9), 0
+        while coming or any(not job.get("script") for job in jobs):
+            waiting, running = [job for job in jobs if not job["running"]], [job for job in jobs if job["running"]]
+            moves = [("come", None)] * 2 * bool(coming) + [("start", job) for job in waiting if ready(job)]
+            moves += [("end", job) for job in running if not any(job["pid"] in families and other["pid"] in families[job["pid"]] for other in jobs if other is not job)]
+            assert moves, f"game {game}: nobody can go on: {jobs}"
+            move, job = rng.choice(moves)
+            if move == "come":
+                coming, number = coming - 1, number + 1
+                kind = rng.choices(["gpu", "share", "alone", "script", "old"], [6, 6, 2, 1, 1])[0]
+                job = {"file": tmp_path / f"{number:03d}.json", "pid": number, "command": kind, "running": kind == "script"}
+                if kind == "script":
+                    job["script"] = True
+                elif kind != "old":
+                    job |= {"share": kind == "share", "alone": kind == "alone", "need": rng.choice([0, 0, 3, 6, 10]), "cores": rng.randint(1, 4) if kind == "share" else 1}
+                families[number] = {number}
+                parents = [other for other in running if other.get("script") and kind in ("gpu", "share", "alone") or other.get("share") and kind == "gpu"]
+                if parents and rng.random() < 0.6:
+                    parent = rng.choice(parents)
+                    for pids in families.values():
+                        if parent["pid"] in pids:
+                            pids.add(number)
+                    if not parent.get("script"):
+                        job["inside"] = str(parent["file"])
+                    seen["held" if parent.get("script") else "nested"] += 1
+                jobs.append(job)
+            elif move == "end":
+                jobs.remove(job)
+            else:
+                before = [other for other in waiting if other["file"] < job["file"] and ready(other)]
+                job["running"] = True
+                now = [other for other in jobs if other["running"] and not other.get("script")]
+                assert sum(not other.get("share") for other in now) <= 1 and (len(now) == 1 or not any(other.get("alone") for other in now)), now
+                files = {str(other["file"]) for other in now}
+                assert sum(other.get("need", 0) for other in now if other.get("inside") not in files) <= 10 and sum(other["cores"] for other in now if other.get("share")) <= 4
+                for other in before:
+                    assert ready(other) or gpu._written(job.get("inside", "")), (job, other, jobs)
+                seen["started"] += 1
+    print(seen)
+    assert seen["started"] > 10_000 and seen["nested"] > 300 and seen["held"] > 300
+
+
+def test_share_or_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    with pytest.raises(ValueError, match="cannot be alone"), gpu.turn("mine", share=True, alone=True):
+        pass
+    said = subprocess.run([sys.executable, "-m", "rigel", "run", "--share", "--alone", "--", "true"], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+    assert said.returncode == 2 and "give --share or --alone" in said.stderr
+
+
+def test_many_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many jobs of all kinds come at any time and lose `rigel run` at any time. Two that need the GPU never run at once, one that
+    wants to be alone is alone, those that share do run beside others, and the queue ends empty."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
+    rng, log, here, one = random.Random(2), tmp_path / "log", tmp_path / "here", tmp_path / "gpu"
+    here.mkdir()
+    look = f"[ $(ls {here} | wc -l) = 1 ] || echo clash >> {log}"
+    commands = {SHARE: f"mkdir {here}/$$; [ $(ls {here} | wc -l) = 1 ] || echo beside >> {log}; ls {here} | grep -q alone && echo clash >> {log}; sleep 0.0$(($$ % 9)); rmdir {here}/$$",
+                RUN: f"mkdir {one} 2>/dev/null || echo clash >> {log}; mkdir {here}/$$; ls {here} | grep -q alone && echo clash >> {log}; sleep 0.0$(($$ % 9)); rmdir {here}/$$ {one}",
+                ALONE: f"mkdir {here}/alone$$; {look}; sleep 0.0$(($$ % 9)); {look}; rmdir {here}/alone$$"}
+    jobs, killed, started = [], 0, time.monotonic()
+    while len(jobs) < 50 or any(job.poll() is None for job in jobs) or gpu.queue():
+        assert time.monotonic() - started < 100, gpu.queue()
+        if len(jobs) < 50 and rng.random() < 0.7:
+            how = rng.choices([SHARE, RUN, ALONE], [6, 3, 1])[0]
+            jobs.append(start(gpu.QUEUE, commands[how] + f"; echo job >> {log}", how))
+        if rng.random() < 0.2 and (left := [job for job in jobs if job.poll() is None]):
+            rng.choice(left).kill()
+            killed += 1
+        time.sleep(rng.uniform(0, 0.1))
+    ran = log.read_text().split()
+    print(f"{ran.count('job')} of {len(jobs)} jobs have run, {killed} killed, {ran.count('beside')} began beside others")
+    assert "clash" not in ran and len(jobs) - killed <= ran.count("job") <= len(jobs) and killed > 8 and ran.count("beside") > 5
+
+
 def test_left_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """What a command leaves running in the background after its end does not hold up the next job, and is no part of a turn."""
     monkeypatch.setattr(gpu, "QUEUE", tmp_path / "queue")
@@ -177,7 +478,7 @@ def test_left_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         over = str(gpu.QUEUE / "1-1.json")  # a turn that is over
         monkeypatch.setenv(gpu.TURN, over)
         monkeypatch.setattr(gpu, "EVERY", 0.3)
-        with gpu.turn("late", quiet=0, share=True):
+        with gpu.turn("late", quiet=0):
             assert [j["command"] for j in gpu.queue()] == ["late"]
             with gpu.turn("inner", quiet=0):
                 assert [j["command"] for j in gpu.queue()] == ["late"]
@@ -230,7 +531,7 @@ def test_part_that_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times:
             raise OSError("no space left on device")
         write(file, job)
 
-    with gpu.turn("outer", quiet=0, share=True):
+    with gpu.turn("outer", quiet=0):
         with monkeypatch.context() as m, pytest.raises(OSError, match="no space"):
             m.setattr(gpu, "_write", full)
             with gpu.turn("inner", quiet=0):
@@ -255,7 +556,7 @@ def test_ctrl_c_behind_the_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
     before = signal.signal(signal.SIGINT, interrupted)
     try:
-        with gpu.turn("outer", quiet=0, share=True) if part else nullcontext():
+        with gpu.turn("outer", quiet=0) if part else nullcontext():
             outer = os.environ.get(gpu.TURN)
             for peace in range(times):  # so many of these moments are left in peace
                 left = iter([False] * peace + [True])
@@ -267,7 +568,7 @@ def test_ctrl_c_behind_the_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
                 with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
                     m.setattr(place, what, disturbed)
-                    with gpu.turn("mine", quiet=0, share=True):
+                    with gpu.turn("mine", quiet=0):
                         assert peace == times - 1
                 assert [(job["command"], len(job["alive"])) for job in gpu.queue()] == [("outer", 1)] * part
                 assert os.environ.get(gpu.TURN) == outer and len(seen) == peace + 1
@@ -283,7 +584,7 @@ def test_ctrl_c_before_the_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     comes each time that a job, or a part of a job that goes on, wants to look at the queue."""
     monkeypatch.setattr(gpu, "QUEUE", tmp_path)
     mask, blocked = signal.pthread_sigmask, signal.pthread_sigmask(signal.SIG_BLOCK, ())
-    with gpu.turn("outer", quiet=0, share=True) if part else nullcontext():
+    with gpu.turn("outer", quiet=0) if part else nullcontext():
         for peace in range(times):
             left = iter([False] * peace + [True])
 
@@ -295,7 +596,7 @@ def test_ctrl_c_before_the_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
             with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
                 m.setattr(signal, "pthread_sigmask", as_python_does)
-                with gpu.turn("mine", quiet=0, share=True):
+                with gpu.turn("mine", quiet=0):
                     assert peace == times - 1
             assert [(job["command"], len(job["alive"])) for job in gpu.queue()] == [("outer", 1)] * part
             assert mask(signal.SIG_BLOCK, ()) == blocked
@@ -320,7 +621,7 @@ def test_reserve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = subprocess.Popen(["sleep", "0.6"])
     assert "now wait" in gpu.reserve(script.pid) and "already" in gpu.reserve(script.pid)
     assert [(job["command"], job["running"], job["alive"]) for job in gpu.queue()] == [("sleep 0.6", True, [script.pid])]
-    with gpu.turn("mine", quiet=0, share=True):
+    with gpu.turn("mine", quiet=0):
         assert script.poll() is not None
     assert gpu.queue() == []
     with pytest.raises(SystemExit, match="is not running"):
