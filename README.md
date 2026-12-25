@@ -1,6 +1,6 @@
 # rigel
 
-rigel runs small language models on a Mac's GPU. You give it a list of prompts, and it writes all the answers at the same time.
+rigel runs small language models on a Mac's GPU. You give it a list of prompts, and it writes up to 32 answers at the same time.
 
 Here is one job done by rigel and by [mlx-lm](https://github.com/ml-explore/mlx-lm), another program that runs these models on Macs. The job is to write 32 texts of 512 tokens each. A token is a word or a piece of one.
 
@@ -15,6 +15,8 @@ Here is one job done by rigel and by [mlx-lm](https://github.com/ml-explore/mlx-
 | GitHub's Macs with an M1 | 52 s | 30 s | 1.7 times as fast |
 
 The model was Qwen3.5-0.8B. In the table, both programs ran with their own settings. The chart also has mlx-lm with float16, the number format that rigel uses, and there rigel was 1.5 times as fast. With fewer texts it was 1.5 to 1.9 times as fast. The details are [further down](#how-the-speed-was-measured).
+
+mlx-lm is the only program that rigel has been timed against so far. [Where rigel fits](#where-rigel-fits) names the others.
 
 ## What you need
 
@@ -54,7 +56,7 @@ You get one line per question:
 {"id": 2, "text": "56", "tokens": 3, "finish": "stop"}
 ```
 
-`--most` is the longest an answer may get, in tokens. Put all your questions into one file, because a hundred questions in one run are much faster than a hundred runs with one question each.
+`--most` is the longest an answer may get, in tokens. `--batch` is how many it writes at the same time, 32 unless you change it. Put all your questions into one file, because a hundred questions in one run are much faster than a hundred runs with one question each.
 
 There are two more ways to ask. `rigel choose` tells you how likely each of a few words is as the next one, which suits multiple choice. `rigel score` tells you how likely a given ending is. `uv run rigel --help` lists everything.
 
@@ -83,6 +85,23 @@ To use rigel in another project, run `uv add git+https://github.com/mahimn01/rig
 | `ibm-granite/granite-4.2-8b` | 18 to 22 GB |
 
 Bigger models give better answers and take longer. Other models do not work. rigel can't train models, and it can't use versions that were shrunk to 4 bits.
+
+## Where rigel fits
+
+rigel does one job. For other jobs there are other programs:
+
+| You want | Use |
+|---|---|
+| to chat with a model, or to let other apps use it | [LM Studio](https://lmstudio.ai), [Ollama](https://github.com/ollama/ollama), [llama.cpp](https://github.com/ggml-org/llama.cpp) or [oMLX](https://github.com/jundot/omlx) |
+| a model that is not in the list above, or one in 4 bits | [mlx-lm](https://github.com/ml-explore/mlx-lm) or llama.cpp |
+| a server that answers many people at the same time | [vllm-metal](https://github.com/vllm-project/vllm-metal) or oMLX |
+| answers to a long list of prompts, from a model in the list above | rigel |
+
+The closest program is vllm-metal, which brings vLLM to Macs. It can also take a list of prompts from Python and answer them together. It runs Qwen3.5 and many models that rigel can't, and it can also tell you how likely a word is. On M5 chips it can read prompts with the GPU's tensor units, which rigel does not use. rigel has not been timed against it yet (December 2026), so this page can't say which one is faster.
+
+If your prompts are long and your Mac has an M5 chip, try mlx-lm first. It was faster in a [first test](#how-the-speed-was-measured) there.
+
+What rigel has for itself is that it is small. It is about 3,600 lines of Python, C++ and Metal, the language of the GPU. If you want to see how such a program works, you can read all of it.
 
 ## One job at a time
 
@@ -124,6 +143,8 @@ With 16 texts and one turn each, rigel was 1.9 times as fast on the Mac Studio a
 
 GitHub's Macs are virtual machines, and their speed changes from turn to turn. In eight turns, rigel was between 1.4 and 2.1 times as fast. They have only 7 GB of memory. With 32 texts, macOS moved some of it to the disk. That may have slowed mlx-lm more, because it held more.
 
+Those are all M1 chips. In a first test on a laptop with an M5 Pro, with the bigger Qwen3.5-4B, rigel was not faster than mlx-lm. With short prompts the two were about even. With prompts of about 1,000 tokens mlx-lm was clearly faster. Each program had only one turn, and other programs may have been using the laptop, so there are no exact numbers yet. It is also not clear whether the chip or the model makes the difference.
+
 ## Test it
 
 ```
@@ -132,11 +153,11 @@ uv run --group bench rigel run -- python -m bench.speed
 uv run --group bench rigel run --memory 4 -- python -m bench.accuracy --keep /tmp/accuracy
 ```
 
-The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second does the job at the top of this page, three times with each program. That takes two minutes on the Mac Studio and about ten on an M1. The third compares both with a 32-bit run and needs 4 GB of free memory.
+The first line checks that rigel works on your Mac. Checks for models you have not downloaded are skipped. The second does the job in the table at the top, three times with each program. It doesn't run mlx-lm with float16, the middle bar of the chart. That takes two minutes on the Mac Studio and about ten on an M1. The third compares both with a 32-bit run and needs 4 GB of free memory.
 
 GitHub runs the first line on two of its own Macs each time the code changes. One has macOS 15, the other macOS 26.
 
-rigel was made on a Mac Studio with an M1 Max chip and macOS 27.2, and its speed settings come from there. Newer chips have not been tried. They may do better with other settings, and `bench/tune.py` looks for them.
+rigel was made on a Mac Studio with an M1 Max chip and macOS 27.2, and its speed settings come from there. The M5 Pro ran with the same settings. Newer chips may do better with others, and `bench/tune.py` looks for them.
 
 ## License
 
