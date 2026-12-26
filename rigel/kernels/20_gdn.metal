@@ -4,11 +4,11 @@
 //   S = g S;  u = beta (v - S'k);  S = S + k u';  answer = S'q        (' = transposed)
 // q, k and v come out of a short convolution over the last 4 tokens.
 //
-// Writing one token per text, the time goes into moving S. So gdn_step only reads it: the last few updates wait as
-// pairs (k, u) and are worked into S every FOLD tokens, a different head each time. gdn_scan reads long texts: 8 tokens
-// at a time, with S in the registers of 16 SIMD groups, 8 columns each.
+// Writing, the time goes into moving S. So gdn_step only reads it: the last few updates wait as pairs (k, u) and are worked
+// into S every FOLD tokens, a different head each time. gdn_scan reads long texts: 8 tokens at a time, with S in the
+// registers of 16 SIMD groups, 8 columns each.
 //
-// S is stored as 8x8 tiles [k / 8][v / 8] whose rows are v and whose columns are k, so 4 values along k are neighbours.
+// S is stored in 32 or 16 bits, as 8x8 tiles [k / 8][v / 8] whose rows are v and whose columns are k, so 4 values along k are neighbours.
 
 struct Gdn {
   int key_heads, value_heads;
@@ -17,120 +17,164 @@ struct Gdn {
   float eps;
 };
 
-constant int FOLD = 8;
+constant int FOLD = 8;   // how many tokens a table waits for its updates
+constant int RING = 16;  // places for updates, and for the last inputs of the convolution: token number % RING
+constant int G_MOST [[function_constant(8)]];  // most tokens of one text per step: 1 to 8
+constant bool G_SMALL [[function_constant(17)]];  // S is stored in 16 bits
 
-// The updates that wait for one head: pairs first..end-1. The next one goes to `now`. If now = 0, it is time to fold.
+// The updates that wait for one head: those of tokens first..position-1.
 struct Waiting {
-  int now, first, end;
+  int first;
+  bool fold;   // it is time to work them into the table
   bool empty;  // the stored table is from an earlier text and counts as zero
 };
-inline Waiting waiting(int position, int base, int turn) {
+// folded: the table holds the text's first so many tokens. That is only up to date once something has been written.
+inline Waiting waiting(int position, int base, int folded, int turn) {
   Waiting w;
-  w.now = (position + turn) % FOLD;
-  w.end = w.now ? w.now : FOLD;
-  w.first = w.end - min(position - base, w.end);
-  w.empty = base == 0 && position <= w.end;
+  w.first = position == base ? base : folded;
+  w.fold = (position + turn) / FOLD != (w.first + turn) / FOLD;
+  w.empty = w.first == 0;
   return w;
+}
+
+// Item i of the stored tables. Small: half or half4.
+template <typename Small, typename Full> inline Full stored(device Full* state, int i) { return G_SMALL ? Full(((device Small*)state)[i]) : state[i]; }
+template <typename Small, typename Full> inline void store(device Full* state, int i, Full value) {
+  if (G_SMALL) ((device Small*)state)[i] = Small(value);
+  else state[i] = value;
 }
 
 inline float softplus(float x) { return max(x, 0.0f) + log(1.0f + exp(-abs(x))); }
 inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
-// One new token for one head. 128 threads, one per value channel.
-[[kernel]] void gdn_step(device const half* x [[buffer(0)]], device const Row* rows [[buffer(1)]], device const float4* conv [[buffer(2)]],
+// The next token of a text, and perhaps some guessed ones after it, for one head. 128 threads, one per value channel.
+// All of them share one pass over the table. If a guess turns out wrong, nothing has to be undone: only updates of tokens
+// that are certain are ever worked into the table, and the places of the others are simply used again.
+[[kernel]] void gdn_step(device const half* x [[buffer(0)]], device const Segment* texts [[buffer(1)]], device const float4* conv [[buffer(2)]],
                          device const float2* decay [[buffer(3)]], device const float* scale [[buffer(4)]], device half* past [[buffer(5)]],
                          device float4* state [[buffer(6)]], device float* pairs [[buffer(7)]], device float* fades [[buffer(8)]],
-                         device half* y [[buffer(9)]], constant Gdn& p [[buffer(10)]], threadgroup float* shared [[threadgroup(0)]],
-                         uint2 group [[threadgroup_position_in_grid]], ushort j [[thread_index_in_threadgroup]],
-                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-  const int row = group.x, head = group.y, key_head = head * p.key_heads / p.value_heads;
-  const Row me = rows[row];
-  if (me.slot < 0) return;
-  const int channels = (2 * p.key_heads + p.value_heads) * 128, own = me.slot * p.value_heads + head;
-  state += own * 4096;
-  pairs += own * FOLD * 256;
-  fades += own * FOLD;
-  threadgroup float* ks = shared;
-  threadgroup float* qs = shared + 128;
-  threadgroup float3* sums = (threadgroup float3*)(shared + 256);   // [4]
-  threadgroup float2* waits = (threadgroup float2*)(shared + 272);  // [4][FOLD]
-  threadgroup float* squares = shared + 336;                        // [4], apart from `sums`: slower threads may still be reading those
+                         device int* folded [[buffer(9)]], device half* y [[buffer(10)]], constant Gdn& p [[buffer(11)]],
+                         threadgroup float* shared [[threadgroup(0)]], uint2 group [[threadgroup_position_in_grid]],
+                         ushort j [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const Segment text = texts[group.x];
+  if (text.count <= 0) return;
+  const int head = group.y, key_head = head * p.key_heads / p.value_heads, count = G_MOST == 1 ? 1 : text.count;
+  const int channels = (2 * p.key_heads + p.value_heads) * 128, own = text.slot * p.value_heads + head;
+  pairs += own * RING * 256;
+  fades += own * RING;
+  threadgroup float* ks = shared;                  // [tokens][128]
+  threadgroup float* qs = shared + G_MOST * 128;   // [tokens][128]
+  threadgroup float3* sums = (threadgroup float3*)(shared + G_MOST * 256);          // [tokens][4 SIMD groups]
+  threadgroup float2* waits = (threadgroup float2*)(shared + G_MOST * 272);         // [tokens][4][RING]
+  threadgroup float* squares = shared + G_MOST * 400;                               // [tokens][4], apart from `sums`: slower threads may still be reading those
+  threadgroup float2* links = (threadgroup float2*)(shared + G_MOST * 404);         // [tokens][earlier tokens][4]
 
-  // The convolution over this token and the three before it, then SiLU.
-  float qkv[3];
-  device half* ring = past + me.slot * 4 * channels;
-  for (int n = 0; n < 3; n++) {
-    const int c = (n == 2 ? 2 * p.key_heads + head : n * p.key_heads + key_head) * 128 + j;
-    float4 last = 0;
-    last.w = x[tiled(row, c, p.inputs)];
-    for (int back = 1; back < 4 && back <= me.position; back++) last[3 - back] = ring[((me.position - back) & 3) * channels + c];
-    if (n == 2 || head * p.key_heads % p.value_heads == 0) ring[(me.position & 3) * channels + c] = half(last.w);  // two heads may share q and k
-    qkv[n] = silu(dot(last, conv[c]));
-  }
-  const float q = qkv[0], k = qkv[1], v = qkv[2];
-
-  // Lengths of q and k, and how both relate to the waiting updates.
-  const Waiting w = waiting(me.position, me.base, head + p.phase);
-  const bool fold = w.now == 0;
-  ks[j] = k;
-  qs[j] = q;
-  const float3 part = simd_sum(float3(k * k, q * q, k * q));
-  if (lane == 0) sums[sg] = part;
-  if (!fold)
-    for (int m = w.first; m < w.end; m++) {
-      const float2 with = simd_sum(pairs[m * 256 + j] * float2(k, q));
-      if (lane == 0) waits[sg * FOLD + m] = with;
+  // The convolution over each token and the three before it, then SiLU.
+  float qs_own[8], ks_own[8], vs_own[8];
+  device half* ring = past + text.slot * RING * channels;
+  for (int t = 0; t < count; t++) {
+    float qkv[3];
+    for (int n = 0; n < 3; n++) {
+      const int c = (n == 2 ? 2 * p.key_heads + head : n * p.key_heads + key_head) * 128 + j, place = text.position + t;
+      float4 last = 0;
+      last.w = x[tiled(text.row + t, c, p.inputs)];
+      for (int back = 1; back < 4 && back <= place; back++)
+        last[3 - back] = back <= t ? x[tiled(text.row + t - back, c, p.inputs)] : ring[((place - back) % RING) * channels + c];
+      if (n == 2 || head * p.key_heads % p.value_heads == 0) ring[(place % RING) * channels + c] = half(last.w);  // two heads may share q and k
+      qkv[n] = silu(dot(last, conv[c]));
     }
+    qs_own[t] = qkv[0], ks_own[t] = qkv[1], vs_own[t] = qkv[2];
+  }
+
+  // Lengths of q and k, and how both relate to the waiting updates and to the tokens before them in this step.
+  const Waiting w = waiting(text.position, text.base, folded[own], head + p.phase);
+  for (int t = 0; t < count; t++) {
+    const float q = qs_own[t], k = ks_own[t];
+    ks[t * 128 + j] = k;
+    qs[t * 128 + j] = q;
+    const float3 part = simd_sum(float3(k * k, q * q, k * q));
+    if (lane == 0) sums[t * 4 + sg] = part;
+    if (!w.fold)
+      for (int m = w.first; m < text.position; m++) {
+        const float2 with = simd_sum(pairs[(m % RING) * 256 + j] * float2(k, q));
+        if (lane == 0) waits[(t * 4 + sg) * RING + m % RING] = with;
+      }
+    for (int i = 0; i < t; i++) {
+      const float2 with = simd_sum(ks_own[i] * float2(k, q));
+      if (lane == 0) links[(t * G_MOST + i) * 4 + sg] = with;
+    }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float3 all = sums[0] + sums[1] + sums[2] + sums[3];
-  const float k_unit = rsqrt(all.x + 1e-6f), q_unit = rsqrt(all.y + 1e-6f) * 0.08838834764831845f;  // 1 / sqrt(128)
 
   const int gates = 2 * (p.key_heads + p.value_heads) * 128 + head;
-  const float beta = sigmoid(x[tiled(row, gates, p.inputs)]);
-  const float fade = exp(decay[head].x * softplus(x[tiled(row, gates + p.value_heads, p.inputs)] + decay[head].y));
+  float fade[8];
+  for (int t = 0; t < count; t++) fade[t] = exp(decay[head].x * softplus(x[tiled(text.row + t, gates + p.value_heads, p.inputs)] + decay[head].y));
 
   // What each waiting update still counts for in this column, and what the stored table counts for.
-  float held = fold ? 1.0f : fade, u_held[FOLD];
-  for (int m = w.end - 1; m >= w.first; m--) {
-    u_held[m] = held * pairs[m * 256 + 128 + j];
-    held *= fades[m];
+  float held = w.fold ? 1.0f : fade[0], u_held[RING];
+  for (int m = text.position - 1; m >= w.first; m--) {
+    u_held[m % RING] = held * pairs[(m % RING) * 256 + 128 + j];
+    held *= fades[m % RING];
   }
 
-  // One pass over this column of the table: S'k and S'q.
-  float2 got = 0;
+  // One pass over this column of the table: S'k and S'q for all tokens.
+  float2 got[8];
+  for (int t = 0; t < count; t++) got[t] = 0;
   for (int i = 0; i < 32; i++) {
-    device float4& place = state[((i / 2) * 16 + j / 8) * 16 + ((j & 4) << 1 | (i & 1) << 2 | (j & 3))];
-    float4 s = w.empty ? 0.0f : place;
-    if (fold) {
+    const int place = own * 4096 + ((i / 2) * 16 + j / 8) * 16 + ((j & 4) << 1 | (i & 1) << 2 | (j & 3));
+    float4 s = w.empty ? 0.0f : stored<half4>(state, place);
+    if (w.fold) {
       s *= held;
-      for (int m = w.first; m < w.end; m++) s += u_held[m] * ((device float4*)(pairs + m * 256))[i];
-      if (w.first < w.end) place = s;
+      for (int m = w.first; m < text.position; m++) s += u_held[m % RING] * ((device float4*)(pairs + (m % RING) * 256))[i];
+      store<half4>(state, place, s);
     }
-    got += float2(dot(s, ((threadgroup float4*)ks)[i]), dot(s, ((threadgroup float4*)qs)[i]));
+    for (int t = 0; t < count; t++) got[t] += float2(dot(s, ((threadgroup float4*)ks)[t * 32 + i]), dot(s, ((threadgroup float4*)qs)[t * 32 + i]));
   }
-  got *= fold ? fade : held;
-  if (!fold)
-    for (int m = w.first; m < w.end; m++) got += u_held[m] * (waits[m] + waits[FOLD + m] + waits[2 * FOLD + m] + waits[3 * FOLD + m]);
-  const float u = beta * (v - k_unit * got.x);
-  const float out = q_unit * (got.y + k_unit * all.z * u);
 
-  const float square = simd_sum(out * out);
-  if (lane == 0) squares[sg] = square;
+  // The tokens one after the other: each needs the updates of those before it.
+  float out[8], us[8], k_unit[8], news[8], later = 1;
+  for (int t = 0; t < count; t++) {
+    const float3 all = sums[t * 4] + sums[t * 4 + 1] + sums[t * 4 + 2] + sums[t * 4 + 3];
+    k_unit[t] = rsqrt(all.x + 1e-6f);
+    const float q_unit = rsqrt(all.y + 1e-6f) * 0.08838834764831845f;  // 1 / sqrt(128)
+    float2 g = got[t] * (w.fold ? fade[0] : held);
+    if (!w.fold)
+      for (int m = w.first; m < text.position; m++) {
+        threadgroup const float2* with = waits + t * 4 * RING + m % RING;
+        g += u_held[m % RING] * (with[0] + with[RING] + with[2 * RING] + with[3 * RING]);
+      }
+    if (t > 0) g *= later *= fade[t];
+    for (int i = 0; i < t; i++) {
+      threadgroup const float2* with = links + (t * G_MOST + i) * 4;
+      news[i] *= fade[t];
+      g += news[i] * (with[0] + with[1] + with[2] + with[3]);
+    }
+    const float beta = sigmoid(x[tiled(text.row + t, gates, p.inputs)]);
+    us[t] = beta * (vs_own[t] - k_unit[t] * g.x);
+    news[t] = us[t] * k_unit[t];
+    out[t] = q_unit * (g.y + k_unit[t] * all.z * us[t]);
+    const float square = simd_sum(out[t] * out[t]);
+    if (lane == 0) squares[t * 4 + sg] = square;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // everyone has read the pairs
-  pairs[w.now * 256 + j] = k * k_unit;
-  pairs[w.now * 256 + 128 + j] = u;
-  if (j == 0) fades[w.now] = fade;
 
-  const float unit = rsqrt((squares[0] + squares[1] + squares[2] + squares[3]) / 128 + p.eps);
-  const float z = x[tiled(row, (2 * p.key_heads + p.value_heads + head) * 128 + j, p.inputs)];
-  y[tiled(row, head * 128 + j, p.value_heads * 16)] = half(out * unit * scale[j] * silu(z));
+  if (j == 0 && (w.fold || text.position == text.base)) folded[own] = text.position;
+  for (int t = 0; t < count; t++) {
+    const int place = (text.position + t) % RING;
+    pairs[place * 256 + j] = ks_own[t] * k_unit[t];
+    pairs[place * 256 + 128 + j] = us[t];
+    if (j == 0) fades[place] = fade[t];
+    const float unit = rsqrt((squares[t * 4] + squares[t * 4 + 1] + squares[t * 4 + 2] + squares[t * 4 + 3]) / 128 + p.eps);
+    const float z = x[tiled(text.row + t, (2 * p.key_heads + p.value_heads + head) * 128 + j, p.inputs)];
+    y[tiled(text.row + t, head * 128 + j, p.value_heads * 16)] = half(out[t] * unit * scale[j] * silu(z));
+  }
 }
 
 // Many tokens of one text, for one head. 16 SIMD groups, each with 8 value channels.
 [[kernel, max_total_threads_per_threadgroup(512)]] void gdn_scan(device const half2* x [[buffer(0)]], device const Segment* segments [[buffer(1)]], device const float4* conv [[buffer(2)]],
                          device const float2* decay [[buffer(3)]], device const float* scale [[buffer(4)]], device const half* past [[buffer(5)]],
                          device float* state [[buffer(6)]], device const float* pairs [[buffer(7)]], device const float* fades [[buffer(8)]],
-                         device half2* y [[buffer(9)]], constant Gdn& p [[buffer(10)]], threadgroup float2* shared [[threadgroup(0)]],
+                         device const int* folded [[buffer(9)]], device half2* y [[buffer(10)]], constant Gdn& p [[buffer(11)]], threadgroup float2* shared [[threadgroup(0)]],
                          uint2 group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                          ushort lane [[thread_index_in_simdgroup]]) {
   const Segment text = segments[group.x];
@@ -138,10 +182,9 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
   const int channels = (2 * p.key_heads + p.value_heads) * 128, own = text.slot * p.value_heads + head;
   const ushort2 at = spot(lane);
   const ushort r = at.y, c = at.x;  // this thread's token (or key channel), and the first of its two columns
-  state += own * 16384;
-  pairs += own * FOLD * 256;
-  fades += own * FOLD;
-  past += text.slot * 4 * channels;
+  pairs += own * RING * 256;
+  fades += own * RING;
+  past += text.slot * RING * channels;
   threadgroup float2* keys = shared;             // [16 tiles][32]
   threadgroup float2* queries = shared + 512;    // [16 tiles][32]
   threadgroup float2* key_key = shared + 1024;   // [16 parts][32]
@@ -151,17 +194,17 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
   // The state after everything before this text, 8 of its columns: S[key tile] with rows = key, columns = value.
   mat S[16];
   {
-    const Waiting w = waiting(text.position, text.base, head + p.phase);
+    const Waiting w = waiting(text.position, text.base, folded[own], 0);
     float held = 1;
-    float2 u[FOLD];
-    for (int m = w.end - 1; m >= w.first; m--) {
-      u[m] = held * ((device const float2*)(pairs + m * 256 + 128 + sg * 8 + c))[0];
-      held *= fades[m];
+    float2 u[RING];
+    for (int m = text.position - 1; m >= w.first; m--) {
+      u[m % RING] = held * ((device const float2*)(pairs + (m % RING) * 256 + 128 + sg * 8 + c))[0];
+      held *= fades[m % RING];
     }
     for (int i = 0; i < 16; i++) {
-      device const float* tile = state + (i * 16 + sg) * 64;
-      float2 s = w.empty ? 0.0f : held * float2(tile[cell(c, r)], tile[cell(c + 1, r)]);
-      for (int m = w.first; m < w.end; m++) s += u[m] * pairs[m * 256 + i * 8 + r];
+      const int tile = own * 16384 + (i * 16 + sg) * 64;
+      float2 s = w.empty ? 0.0f : held * float2(stored<half>(state, tile + cell(c, r)), stored<half>(state, tile + cell(c + 1, r)));
+      for (int m = w.first; m < text.position; m++) s += u[m % RING] * pairs[(m % RING) * 256 + i * 8 + r];
       mine(S[i]) = s;
     }
   }
@@ -182,7 +225,7 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
         const int t = start + r - back, place = text.position + t;
         float2 v = 0;
         if (t >= 0) v = float2(x[(((text.row + t) / 8) * p.inputs + tiles[n]) * 32 + holder(t & 7, c)]);
-        else if (place >= 0) v = float2(((device const half2*)(past + (place & 3) * channels + tiles[n] * 8 + c))[0]);
+        else if (place >= 0) v = float2(((device const half2*)(past + (place % RING) * channels + tiles[n] * 8 + c))[0]);
         sum += v * float2(f[0][3 - back], f[1][3 - back]);
       }
       qkv[n] = silu(sum);
@@ -276,9 +319,9 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
   }
 
   for (int i = 0; i < 16; i++) {
-    device float* tile = state + (i * 16 + sg) * 64;
-    tile[cell(c, r)] = mine(S[i]).x;
-    tile[cell(c + 1, r)] = mine(S[i]).y;
+    const int tile = own * 16384 + (i * 16 + sg) * 64;
+    store<half>(state, tile + cell(c, r), mine(S[i]).x);
+    store<half>(state, tile + cell(c + 1, r), mine(S[i]).y);
   }
 }
 
@@ -288,5 +331,5 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
   const Segment text = segments[id.x];
   const int channels = (2 * p.key_heads + p.value_heads) * 128;
   for (int t = max(0, text.count - 3); t < text.count; t++)
-    past[(text.slot * 4 + ((text.position + t) & 3)) * channels + id.y] = x[tiled(text.row + t, id.y, p.inputs)];
+    past[(text.slot * RING + (text.position + t) % RING) * channels + id.y] = x[tiled(text.row + t, id.y, p.inputs)];
 }

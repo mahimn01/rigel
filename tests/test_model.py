@@ -23,6 +23,7 @@ def test_read_and_write(name: str, bits: int, limit: float) -> None:
     for i, (slot, n) in enumerate(zip(slots, LENGTHS)):  # it goes on with the given words, so that every step can be compared
         model.texts.np[slot, : n + NEW] = want[f"text{i}"]
         model.choices.np["forced"][slot] = n + NEW
+        model.last.np[slot] = n - 1
     scores = lambda: from_tiles(model.scores.np, 3, model.shape.vocabulary).copy()
 
     # The log-probabilities of its own words, read in one go: at the places after which the expected scores are known.
@@ -41,10 +42,26 @@ def test_read_and_write(name: str, bits: int, limit: float) -> None:
     model.read([(3, 40, 261, 40), (0, 0, 77, 0), (2, 0, 8, 0)], choose=[0, 1, 2]).wait()
     got = [scores()]
     for i in range(NEW - 1):
-        model.write([(slot, n + i, n) for slot, n in zip(slots, LENGTHS)], 2).wait()
+        model.write([(slot, n, n + NEW) for slot, n in zip(slots, LENGTHS)], 2).wait()
         got.append(scores())
     for i, n in enumerate(LENGTHS):
         mine, exact = np.stack(got)[:, i], want[f"scores{i}"]
         off, spread = np.sqrt(((mine - exact) ** 2).mean()), exact.std()
         print(f"{name}, {bits} bits, text of {n}: a score is off by {off / spread:.5f} of the spread (at most {np.abs(mine - exact).max() / spread:.4f}), same best word in {(mine.argmax(-1) == exact.argmax(-1)).sum()} of {NEW}")
         assert off < limit * spread
+
+
+@pytest.mark.parametrize("layer", range(3))
+def test_a_full_state_is_noticed(layer: int) -> None:
+    """A number in the state of a recurrent layer has become too large for 16 bits. The next attention layer notices it, whether
+    the text is read on, written, or written with guesses."""
+    model = Model(clip(Files(need("0.8B"))), slots=8, length=256, rows=256, layers=LAYERS)
+    model.table.np[:] = np.arange(model.pages).reshape(model.table.shape)
+    model.choices.np[:] = 0
+    model.texts.np[:3, :48] = np.random.default_rng(1).integers(0, 8192, (3, 48))
+    model.read([(slot, 0, 40, 0) for slot in range(3)], choose=[0, 1]).wait()
+    model.layers[layer][0].by_slot[1].np[:3, 2, 77] = np.inf
+    model.read([(2, 40, 8, 40)]).wait()
+    model.write([(0, 40, 60)], 1).wait()
+    model.write([(1, 40, 60)], 1, rows=8).wait()
+    assert model.failed.np[:3].tolist() == [40, 40, 40]

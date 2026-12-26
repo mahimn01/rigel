@@ -37,7 +37,7 @@ inline mat flip(mat m, ushort lane) {
 // What a pass over the network works on. Every row of the activations is one token.
 struct Row {
   int slot, position;  // where its history lives (-1: an empty row), and its place in the text
-  int base;            // the recurrent state of the slot was last complete after this many tokens
+  int guesses;         // how many of the text's tokens up to this one are only guessed (see 50_guess.metal)
 };
 // How the next token of a text is chosen.
 struct Choice {
@@ -46,20 +46,18 @@ struct Choice {
   int top_k;       // of at most this many tokens (up to 64); 0: of all
   float penalty;   // taken off the score of every token that the text already contains
   uint2 seed;
-  int forced;      // before this position the next token is already given and is not replaced
+  int forced;      // before this position the next token is already given and is not replaced; not together with guesses
   int unused;
 };
-// A run of neighbouring rows that belong to one text. It starts at a multiple of 8 rows.
+// A run of neighbouring rows that belong to one text. When reading, it starts at a multiple of 8 rows.
 struct Segment {
-  int slot, row, count, position, base;
+  int slot, row, count, position;
+  int base;  // the recurrent state of the slot was last complete after this many tokens
 };
 
 inline float silu(float x) { return x / (1.0f + exp(-x)); }
 inline float2 silu(float2 x) { return x / (1.0f + exp(-x)); }
 inline float bf16(ushort bits) { return as_type<float>(uint(bits) << 16); }
-
-// The list of texts that the next writing steps go on with.
-[[kernel]] void set_rows(device const Row* from [[buffer(0)]], device Row* to [[buffer(1)]], uint id [[thread_position_in_grid]]) { to[id] = from[id]; }
 
 // Copies whole items of an array onto others: pairs = (from, to), size = 16-byte units per item.
 [[kernel]] void copy(device uint4* items [[buffer(0)]], device const int2* pairs [[buffer(1)]], constant int& size [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {

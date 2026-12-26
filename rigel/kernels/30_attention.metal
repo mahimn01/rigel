@@ -11,6 +11,7 @@
 //
 // Writing (one new token per text):  attention_keep, attention_match, attention_read, attention_merge
 // Reading (many tokens per text):    attention_keep, attention_scan
+// Writing with guesses:              all of them; a text that fills 8 rows goes through its history only once, with attention_scan
 
 struct Attention {
   int heads;     // query heads
@@ -26,6 +27,10 @@ constant bool A_NORM [[function_constant(12)]];  // queries and keys are normali
 constant bool A_GATE [[function_constant(13)]];  // each query comes with a gate for the answer
 
 constant bool A_SMALL [[function_constant(15)]]; // the history is stored in 8 bits
+constant bool A_MIXED [[function_constant(16)]]; // writing with guesses
+
+// Do this row and its 7 neighbours belong to one text? Then attention_scan takes care of them.
+inline bool together(device const Row* rows, uint row) { return rows[row & ~7u].slot >= 0 && rows[row & ~7u].slot == rows[row | 7u].slot; }
 
 constant int PAGE = 256;
 constant int BLOCK = PAGE * A_DIM * (A_SMALL ? 9 : 16) / 8;  // bytes of one page for one key head: values, then scales
@@ -142,7 +147,7 @@ inline float4 turned(float4 v, float4 other, int c, device const float2* angles)
                                 ushort lane [[thread_index_in_simdgroup]]) {
   const Row me = rows[group.x];
   const int kv = group.y, page = group.z, kvs = p.heads / 4, fours = A_DIM / 4;
-  if (me.slot < 0 || page > me.position / PAGE) return;
+  if (me.slot < 0 || page > me.position / PAGE || (A_MIXED && together(rows, group.x))) return;
   threadgroup float4* q = shared;                                 // [4 heads][channels / 4]
   threadgroup float* part = (threadgroup float*)(shared + 256);   // [8 SIMD groups]
   threadgroup float4* tops = shared + 258;                        // [8 SIMD groups]
@@ -201,7 +206,7 @@ inline float4 turned(float4 v, float4 other, int c, device const float2* angles)
                                ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const Row me = rows[group.x];
   const int kv = group.y, page = group.z, kvs = p.heads / 4;
-  if (me.slot < 0 || page > me.position / PAGE) return;
+  if (me.slot < 0 || page > me.position / PAGE || (A_MIXED && together(rows, group.x))) return;
   threadgroup float4* w = shared;                          // [4 heads][tokens / 4]
   threadgroup float* part = (threadgroup float*)(shared + 256);  // [8 SIMD groups]
   const int own = (group.x * kvs + kv) * p.history;
@@ -243,7 +248,7 @@ inline float4 turned(float4 v, float4 other, int c, device const float2* angles)
                                 device const float4* totals [[buffer(3)]], device half* y [[buffer(4)]], constant Attention& p [[buffer(5)]],
                                 uint3 id [[thread_position_in_grid]]) {
   const Row me = rows[id.x];
-  if (me.slot < 0) return;
+  if (me.slot < 0 || (A_MIXED && together(rows, id.x))) return;
   const int own = (id.x * (p.heads / 4) + id.y) * p.history;
   float4 sum = 0, total = 0;
   for (int n = 0; n <= me.position / PAGE; n++) {
@@ -269,7 +274,7 @@ inline float4 turned(float4 v, float4 other, int c, device const float2* angles)
     threadgroup half2* shared [[threadgroup(0)]], uint2 group [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const Row me = rows[group.x * 8];
-  if (me.slot < 0) return;
+  if (me.slot < 0 || (A_MIXED && !together(rows, group.x * 8))) return;
   int last = me.position;  // the last token of the text in these rows
   for (int n = 1; n < 8; n++)
     if (rows[group.x * 8 + n].slot == me.slot) last = max(last, rows[group.x * 8 + n].position);

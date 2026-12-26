@@ -22,7 +22,7 @@ from rigel import beginnings, engine as engine_module, memory, metal, model as m
 from rigel.beginnings import common
 from rigel.chat import Chat
 from rigel.engine import Engine, Job, Sampling
-from rigel.model import NEVER, Model
+from rigel.model import LEVELS, NEVER, STEPS, Model
 from rigel.weights import Files
 from tests.make_reference import need
 
@@ -82,15 +82,22 @@ class Stand:
         space = lambda *shape: SimpleNamespace(np=np.zeros(shape, np.int64))
         self.logs = self.logs and SimpleNamespace(np=np.zeros((slots, length, 2)))
         self.texts, self.seen, self.table = space(slots, length), SimpleNamespace(np=np.zeros((slots, 32), np.uint32)), space(slots, length)
+        self.last = SimpleNamespace(np=np.zeros(slots, np.int64))
         self.failed, self.choices = SimpleNamespace(np=np.full(slots, NEVER)), SimpleNamespace(np=[None] * slots)
         self.state, self.complete, self.paper = [[] for _ in range(slots)], [0] * slots, [{} for _ in range(pages)]
+
+    @staticmethod
+    def widest(slots: int) -> int:
+        return slots + 8
 
     def late(self, *work: object) -> SimpleNamespace:
         """Puts work into the queue. Some of it is done at once, the rest when somebody waits for it."""
         if self.heard:
             assert not self.queue, "the engine must wait for what was on its way before it starts anew"
             self.broken = self.heard = False
-        ticket = SimpleNamespace(done=False, lost=False, answers=SimpleNamespace(np=np.zeros((0, 2))))
+        ticket = SimpleNamespace(done=False, lost=False, answers=SimpleNamespace(np=np.zeros((0, 2))), places=None, levels=None)
+        if self.sent[-1][0] == "write":
+            ticket.places, ticket.levels = SimpleNamespace(np=np.zeros(self.slots, np.int64)), SimpleNamespace(np=np.zeros(LEVELS + 1, np.int64))
         self.queue.append((ticket, [*self.first, *work]))
         self.first = []
 
@@ -155,7 +162,7 @@ class Stand:
         token = follow(history, self.choices.np[slot][4], marked)
         if self.fuse < math.inf or self.broken:  # nobody may look at what is written now
             token = self.rng.choice([-1, token + 1000])
-        self.texts.np[slot, place] = token
+        self.texts.np[slot, place], self.last.np[slot] = token, place
         seen[token % 1000 // 32] |= 1 << (token % 1000 % 32)
         if self.logs:
             self.logs.np[slot, place] = token, place
@@ -177,14 +184,29 @@ class Stand:
         self.sent.append(("read", parts, choose, asks, at_once))
         return self.late(work)
 
-    def write(self, rows: list, history: int, tokens: int) -> SimpleNamespace:
+    def write(self, turns: list, history: int, steps: int, rows: int | None) -> SimpleNamespace:
+        """With guesses, some texts get several tokens in one step. The wrong ones stay behind them, in `texts` and in the pages."""
+        assert not rows or len(turns) <= Engine.FEW
         def work(ticket: SimpleNamespace) -> None:
-            for done in range(tokens):
-                for slot, position, base in rows:
-                    assert (position + done) // engine_module.PAGE < history
-                    self.choose(slot, self.take(slot, position + done, base))
+            for _ in range(steps):
+                for slot, base, limit in turns:
+                    first, history_now = self.last.np[slot], [0]
+                    end = min(first + (STEPS if rows else 1), limit - 1)
+                    for position in range(first, end):
+                        assert position // engine_module.PAGE < history
+                        history_now = self.take(slot, position, base)
+                        assert self.broken or self.texts.np[slot, : position + 1].tolist() == history_now  # guesses are taken from here
+                        self.choose(slot, history_now)
+                        if follow(history_now, (1, 2)) % 3:
+                            break
+                    for position in range(self.last.np[slot], end):
+                        self.texts.np[slot, position + 1] = self.rng.randrange(1000)
+                        self.paper[self.table.np[slot, position // engine_module.PAGE]][position % engine_module.PAGE] = -1
+            ticket.places.np[: len(turns)] = [self.last.np[slot] for slot, *_ in turns]
+            ticket.levels.np[sum(ticket.places.np.tolist()) % LEVELS] = 3 * steps
 
-        self.sent.append(("write", rows, history, tokens))
+        assert turns and len({slot for slot, *_ in turns}) == len(turns) and (rows is None or len(turns) <= rows <= self.widest(self.slots) and rows % 8 == 0)
+        self.sent.append(("write", turns, history, steps, rows))
         return self.late(work)
 
     def copy(self, slots: list, pages: list) -> None:
@@ -272,7 +294,7 @@ def test_bookkeeping(part: int, trouble: float, stand_in: None, monkeypatch: pyt
         rng = random.Random(seed)
         jobs = some_jobs(rng)
         largest = max(-(-(len(j.prompt) + j.most) // 8) for j in jobs)
-        engine = Engine(Stand(rng, rng.choice([8, 8, 16]), 128, largest + rng.choice([0, 1, 3, 10, 200]), rng.choice([16, 64, 256]), trouble))
+        engine = Engine(Stand(rng, rng.choice([8, 8, 16]), 128, largest + rng.choice([0, 1, 3, 10, 200]), rng.choice([16, 64, 256]), trouble), guess=rng.random() < 0.7)
         wanted = [expected(job, i) for i, job in enumerate(jobs)]
         for share in (True, False, True):  # one after the other, so that later runs find what earlier ones have left
             before = engine.tokens_read
@@ -374,9 +396,9 @@ def test_the_same_steps(stand_in: None) -> None:
         rng = random.Random(seed)
         jobs, others = some_jobs(rng), some_jobs(rng)
         largest = max(-(-(len(j.prompt) + j.most) // 8) for j in jobs)
-        slots, pages, batch, sent = rng.choice([8, 16]), largest + rng.choice([0, 3, 10, 200]), rng.choice([None, 3, 8]), []
+        slots, pages, batch, sent, guess = rng.choice([8, 16]), largest + rng.choice([0, 3, 10, 200]), rng.choice([None, 3, 8]), [], rng.random() < 0.7
         for before in ([], others):
-            engine = Engine(Stand(random.Random(1), 8, 8, 1, 64, trouble=0))
+            engine = Engine(Stand(random.Random(1), 8, 8, 1, 64, trouble=0), guess=guess)
             engine.model.seconds = lambda n: 0.003
             if before:
                 engine.reserve(24, 128, 400)
@@ -388,12 +410,32 @@ def test_the_same_steps(stand_in: None) -> None:
         assert sent[0] == sent[1], seed
 
 
+def test_width() -> None:
+    """How many rows a step gets: none for guesses that will not come true, and one for each that is worth its time."""
+    model = SimpleNamespace(nbytes=1.5e9, widest=Model.widest)
+    model.seconds = partial(Model.seconds, model)
+    def width(texts: int, before: int = 0, slots: int = 32, idle: int = 0, gained: float = 100, **levels: float) -> int | None:
+        """levels: guesses per text and step, by how likely they are (in 1 / LEVELS). gained: tokens they have brought, where they promised 100."""
+        engine = Engine.__new__(Engine)
+        engine.model, engine.slots, engine.rows, engine.idle, engine.hoped, engine.gained, engine.levels = model, slots, before, idle, 100, gained, np.zeros(LEVELS + 1)
+        for level, count in levels.items():
+            engine.levels[int(level[1:])] = count
+        return engine._width(texts)
+
+    assert width(32) is width(3) is width(32, _10=7) is width(32, idle=14) is None and width(32, idle=15) == width(32, idle=-1) == 32  # nothing to guess, or nothing worth it: only a look now and then
+    assert width(32, _63=1) == width(32, _63=7) == 64 and width(1, _63=7) == 8 and width(4, _63=7) == 32 and width(8, slots=8, _63=7) == 48  # sure guesses, as far as there is room for them
+    assert width(32, _63=0.5) == 48 and width(32, idle=3, _63=0.5) == 48
+    assert all((width(texts, _63=share) or 0) // 8 % 2 == 0 for texts in range(9, 33) for share in (0.1, 0.4, 0.9))  # an odd number of groups of 8 is a waste
+    assert width(8, gained=0, _63=7) is width(1, gained=0, _63=7) is None and width(8, slots=8, gained=90, _63=7) == 48  # guesses that look good, but are always wrong or nearly always right
+    assert width(32, before=48, _63=0.51) == 48 and width(32, before=64, idle=-1) == 32 and width(9, before=8, idle=-1) == 16  # stays only where it is good enough
+
+
 def test_goes_on(stand_in: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """After a stop the texts go on from where they were, also those that still had to wait when the next stop came."""
     monkeypatch.setattr(engine_module, "PAGE", 256)
     monkeypatch.setattr(beginnings, "COPY", 8)
     jobs = [Job(list(range(20)), 40) for _ in range(3)]  # they wait for their common beginning, which takes three passes
-    engine = Engine(Stand(random.Random(1), 8, 64, 8, 8, trouble=0))
+    engine = Engine(Stand(random.Random(1), 8, 64, 8, 8, trouble=0), guess=False)
     engine.model.seconds, engine.model.bad = lambda n: 0.02, {25, 27}  # one token per piece of work; 26 was on its way when 25 was stopped
     with pytest.warns(UserWarning, match="3 texts go on"):
         assert [r.tokens for r in engine.run(jobs)] == [expected(job, i)[0] for i, job in enumerate(jobs)]
@@ -534,7 +576,7 @@ def test_what_fits(monkeypatch: pytest.MonkeyPatch) -> None:
     for case in range(400):
         slot, page, room = (2**20 * rng.choice(some) for some in ([0, 20, 55], [2, 8, 40], [500, 1000, 5000, 30000]))  # as in the real models
         model = SimpleNamespace(slots=8, length=256, pages=8, slot_size=slot, page_size=page, keep_logs=False, shape=SimpleNamespace(vocabulary=248320, kv_heads=8, head_dim=128, turn=128))
-        model.size = partial(Model.size, model)
+        model.size, model.widest = partial(Model.size, model), Model.widest
         held = lambda: model.size(model.slots, model.length, model.pages)
         monkeypatch.setattr(memory, "room", lambda: room)
         monkeypatch.setattr(metal, "used", lambda: held())

@@ -41,23 +41,22 @@ for m, up, down in model.layers:
     kind = "recurrent" if isinstance(m, Recurrent) else "attention"
     table(f"{kind} in", model.h, m.enter, model.entered, norm=True)
     if isinstance(m, Recurrent):
-        add("recurrent state", lambda t: model._recurrent(t, m, model.writing, n, 0))
+        add("recurrent state", lambda t: model._recurrent(t, m, model.parts_of, n, 1))
     else:
-        add("attention history", lambda t: model._attention(t, m, model.writing, n, False, pages))
+        add("attention history", lambda t: model._attention(t, m, model.writing, n, 1, pages))
     table(f"{kind} out", model.mixed, m.leave, model.inner, add=True)
     table("feed-forward in", model.h, up, model.inner, norm=True, glu=True)
     table("feed-forward out", model.inner, down, model.entered, add=True)
 
-model.write([(slot, h, h) for slot in range(n)], pages).wait()  # leaves real numbers in all buffers
-start = model.writing.np.copy()
+model.last.np[:n] = h
+model.write([(slot, h, model.length) for slot in range(n)], pages).wait()  # leaves real numbers in all buffers
 best = [np.inf] * len(steps)
 head = np.inf
 for _ in range(args.rounds):
     for i, (kind, tape, _) in enumerate(steps):
         best[i] = min(best[i], metal.submit(tape, args.repeats).wait() / args.repeats * 1e3)
-    model.writing.np[:] = start
     tape = metal.Tape()
-    model._choose(tape, model.h, model.writing, n)
+    model._choose(tape, model.h, model.writing, n, model.parts_of, n)
     head = min(head, metal.submit(tape).wait() * 1e3)
 
 time, macs, count = defaultdict(float), defaultdict(float), defaultdict(int)

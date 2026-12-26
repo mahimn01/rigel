@@ -5,6 +5,7 @@ in a crowd. Read-only, 0.3 GB of memory and about two seconds of GPU time."""
 import gc
 import math
 import time
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import pytest
 
 from rigel import memory, metal
 from rigel.engine import Engine, Job, Sampling, after, inside
-from rigel.model import NEVER, Model
+from rigel.model import LEVELS, NEVER, Model
 from rigel.weights import Files
 from tests.make_reference import WORDS, clip, need
 from tests.test_sample import CHOICE, reference
@@ -24,16 +25,17 @@ rng = np.random.default_rng(5)
 PROMPTS = [rng.integers(0, WORDS, n).tolist() for n in (300, 1, 17, 8, 129, 64, 2, 700, 33, 5)]
 
 
-def around(model: object) -> Engine:
+def around(model: object, guess: bool = True) -> Engine:
     """An engine for a model that is there already."""
     engine = Engine.__new__(Engine)
     engine.model, engine.slots, engine.pages, engine.gpu_seconds, engine.tokens_read = model, model.slots, model.pages, 0.0, 0
+    engine.guess = guess
     engine._fresh()
     return engine
 
 
-def small(**settings: int) -> Engine:
-    return around(Model(clip(Files(need("0.8B"))), rows=256, layers=4, **settings))  # rows: long prompts take several passes
+def small(guess: bool = True, **settings: int) -> Engine:
+    return around(Model(clip(Files(need("0.8B"))), rows=256, layers=4, **settings), guess)  # rows: long prompts take several passes
 
 
 @pytest.fixture(scope="module", params=[16, 8], ids=["16-bit history", "8-bit history"])
@@ -85,6 +87,27 @@ def test_alone_and_in_a_crowd(engine: Engine, how: Sampling) -> None:
         assert sum(same) >= len(same) - 1  # a tie in the last bits may go the other way
 
 
+@pytest.mark.parametrize("how", [Sampling(), Sampling(0.7, 0.95, 20, 1.5), Sampling(0.5)], ids=["best", "drawn", "drawn from all"])
+def test_guesses(engine: Engine, how: Sampling) -> None:
+    """Guessing ahead saves steps where texts repeat themselves, and changes no text: where one differs, both words must be possible."""
+    phrase = PROMPTS[0][:40]
+    prompts = [phrase * 3 + phrase[:i] for i in range(3, 40, 6)] + PROMPTS
+    jobs = [Job(p, 150, how, seed=(9, i), stops={WORDS - 1}) for i, p in enumerate(prompts)]
+    jobs[2].pause, jobs[2].then = 31, lambda tokens: phrase[:9]
+    got, sent, write = [], [], engine.model.write
+    for guess in (False, True, True):
+        engine.guess, steps = guess, []
+        engine.model.write = lambda turns, history, count, rows: steps.append(count) or write(turns, history, count, rows)
+        got.append([r.tokens for r in engine.run(jobs)])
+        sent.append(sum(steps))
+        tidy(engine)
+    del engine.model.write
+    parted = [near_ties(engine, job, a, b) for job, a, b in zip(jobs, *got[:2])] if engine.model.history_bits == 16 else [a != b for a, b in zip(*got[:2])]
+    print(f"{how}: {sent[0]} steps without guesses, {sent[1]} with them; {parted.count(0)} of {len(jobs)} texts identical, {sum(parted)} near ties in the others")
+    assert got[1] == got[2] and sent[1] < sent[0] * (0.8 if how.temperature == 0 else 1)
+    assert parted.count(0) >= len(jobs) * 0.7
+
+
 def test_common_beginnings(engine: Engine) -> None:
     """Reading what several prompts have in common only once must not change what comes out. See also test_beginnings.py."""
     examples, drawn = PROMPTS[0], Sampling(1.0, 0.95)
@@ -93,7 +116,7 @@ def test_common_beginnings(engine: Engine) -> None:
     jobs += [Job(q + e, asks=inside(q + e, len(q))) for q in questions[:2] for e in (PROMPTS[2], PROMPTS[3], PROMPTS[1])]  # which ending is the likeliest?
     jobs += [Job(examples, 9, asks=after(examples, [3])), Job(PROMPTS[7], 30, drawn), Job(PROMPTS[7] + [5], 30, drawn, pause=9, then=lambda tokens: [11, 12, 13])]
     jobs += [Job(questions[1], 5, asks=[(350, 7)]), Job(examples + PROMPTS[4], 30, Sampling(penalty=1000.0), counted=[4])]
-    jobs = [jobs[i] for i in rng.permutation(len(jobs))]
+    jobs = [replace(jobs[i], seed=(place, 0)) for place, i in enumerate(rng.permutation(len(jobs)))]
     read, got = [], []
     for share in (False, True, True):
         engine.tokens_read = 0
@@ -107,7 +130,8 @@ def test_common_beginnings(engine: Engine) -> None:
     off = max(abs(x - y) for a, b in zip(apart, together) for (_, x), (_, y) in zip(a.answers, b.answers))
     print(f"{read[0]} tokens read without sharing, {read[1]} with it; {same} of {len(jobs)} texts identical, log-probabilities at most {off:.4f} apart")
     if engine.model.history_bits == 16:
-        assert same >= len(jobs) - 2 and off < 0.03
+        ties = [near_ties(engine, job, a.tokens, b.tokens) for job, a, b in zip(jobs, apart, together)]  # where a text differs, both words must be possible
+        assert ties.count(0) == same >= len(jobs) * 0.8 and off < 0.03
 
 
 def test_stops_limits_and_added_tokens(engine: Engine) -> None:
@@ -235,7 +259,7 @@ def test_size() -> None:
     engine.reserve(16, 2000, 9)
     m = engine.model
     each = lambda buffers: sum(b.nbytes // b.shape[0] for b in buffers)
-    texts, any_way = [m.texts, m.logs, m.scores, m.matches, m.peaks, m.totals, m.parts], m.size(0, 2000, 0)
+    texts, any_way = [m.texts, m.logs, *[b for b in (m.scores, m.matches, m.peaks, m.totals, m.parts) for _ in range(m.widest(1))]], m.size(0, 2000, 0)  # with rows for guesses
     assert (m.slots, m.length, m.pages) == (16, 2000, 9) and any_way == m.angles.nbytes
     assert m.size(1, 2000, 0) - any_way == each(texts) + each(b for mixer, *_ in m.layers for b in mixer.by_slot)
     assert m.size(0, 2000, 1) - any_way == each(b for mixer, *_ in m.layers for b in mixer.by_page) > 0
@@ -303,16 +327,29 @@ def test_numbers_that_are_too_large(tmp_path: Path, bits: int) -> None:
 @pytest.mark.parametrize("stop, failed, fine", [(7, 2, True), (7, 1, False), (8, 2, False), (8, NEVER, False)])
 def test_an_ended_text_may_break(stop: int, failed: int, fine: bool) -> None:
     """What the network makes of a text's last word, and of what comes after it, does not count. A failure before it does."""
-    text = SimpleNamespace(slot=0, over=False, job=SimpleNamespace(stops={stop}), node=SimpleNamespace(nexts=[], start=0.0))
+    text = SimpleNamespace(slot=0, over=False, sure=1, limit=9, least=3, most=3, job=SimpleNamespace(stops={stop}), node=SimpleNamespace(nexts=[], start=0.0))
     engine = around(SimpleNamespace(slots=0, pages=0, first=[], passes=[], plans=[], texts=SimpleNamespace(np=np.array([[1, 5, 7, -1]])), failed=SimpleNamespace(np=[failed])))
     engine._end = lambda text, end, finish, now: ended.append((end, finish))
     ended: list[tuple[int, str]] = []
-    engine.flying.append((SimpleNamespace(wait=lambda: 0.1, answers=None), [(text, 1, 3)], []))
+    engine.flying.append((SimpleNamespace(wait=lambda: 0.1, answers=None, places=None), [(text, 9, 3, 3)], []))
     if fine:
         assert engine._collect() == [(text, 2)] and ended == [(3, "stop")]
     else:
         with pytest.raises(FloatingPointError):
             engine._collect()
+
+
+def test_only_what_counts_is_a_gain() -> None:
+    """Two steps have brought a text eight tokens. If it has ended before that, right guesses behind its end have gained nothing."""
+    for stop, gained in ((99, 6), (4, 2), (1, 0)):
+        text = SimpleNamespace(slot=0, over=False, sure=1, limit=99, least=2, most=16, job=SimpleNamespace(stops={stop}), node=SimpleNamespace(nexts=[], start=0.0))
+        engine = around(SimpleNamespace(slots=0, pages=0, first=[], passes=[], plans=[], texts=SimpleNamespace(np=np.arange(20)[None]), failed=SimpleNamespace(np=[99])))
+        engine._end = lambda text, end, finish, now: None
+        levels = np.zeros(LEVELS + 1)
+        levels[0] = 5 * LEVELS
+        engine.flying.append((SimpleNamespace(wait=lambda: 0.1, answers=None, places=SimpleNamespace(np=np.array([8])), levels=SimpleNamespace(np=levels)), [(text, 99, 2, 16)], []))
+        engine._collect()
+        assert (engine.hoped, engine.gained) == (0.98 * 50 + 5, 0.98 * 50 + gained)
 
 
 def test_a_failed_submission_is_over(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:

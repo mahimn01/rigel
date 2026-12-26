@@ -98,7 +98,8 @@ def rigel() -> None:
                 got.append(scores())
         else:
             for at in range(args.start, args.length, args.every):
-                model.write([(slot, at, args.start) for slot in range(TEXTS)], (at + args.every) // 256 + 1, args.every).wait()
+                model.last.np[:TEXTS] = at
+                model.write([(slot, args.start, args.length + 8) for slot in range(TEXTS)], (at + args.every) // 256 + 1, args.every).wait()
                 got.append(scores())
         report(f"rigel, {args.bits} bits, {way}", np.stack(got, 1), start)
 

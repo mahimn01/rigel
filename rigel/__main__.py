@@ -57,7 +57,7 @@ def main() -> int:
         p.add_argument("--revision")
         p.add_argument("--batch", type=int, default=32, help="most texts at the same time")
         p.add_argument("--now", action="store_true", help="do not wait for a free GPU: next to another job both are slow, and macOS may stop one of them")
-        p.add_argument("--exact", action="store_true", help="keep the attention history in 16 instead of 8 bits: closer to the exact result, slower for long texts")
+        p.add_argument("--exact", action="store_true", help="keep what has been read in 16 or 32 bits instead of 8 or 16: closer to the exact result, slower for long texts")
         p.add_argument("--thinking", choices=("on", "off"), help="for chat templates that have this switch")
         if kind == "choose":
             p.add_argument("--words", nargs="+", required=True, help="single tokens")

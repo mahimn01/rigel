@@ -5,7 +5,7 @@ import pytest
 
 from rigel import metal
 from rigel.layout import from_tiles, to_tiles
-from rigel.model import spread
+from rigel.model import LEVELS, LONGEST, STEPS, _chances, spread
 from test_dense import packed
 
 rng = np.random.default_rng(3)
@@ -85,14 +85,14 @@ def test_lookup(n: int) -> None:
         exact[n // 2] = bad
         scores.np[:] = to_tiles(exact)
         rows = metal.array(np.stack([np.arange(n), np.zeros(n), np.zeros(n)], 1).astype(np.int32))
-        texts, choices = metal.array(np.full((16, 8), 7, np.int32)), np.zeros(16, CHOICE)
+        chosen, choices = metal.empty(16, np.int32), np.zeros(16, CHOICE)
         choices["heat"], choices["top_p"], choices["top_k"] = 1, 0.95, 20
         tape = metal.Tape()
-        tape.step(metal.kernel("choose", S_PARTS=room // 512), [scores, metal.array(tops), rows, metal.array(choices), metal.empty((16, vocabulary // 32), np.uint32), texts], (700, room, 8), groups=n, group=32)
+        tape.step(metal.kernel("choose", S_PARTS=room // 512), [scores, metal.array(tops), rows, metal.array(choices), chosen], (700, room, 8), groups=n, group=32)
         tape.step(metal.kernel("measure"), [scores, metal.array(tops), totals], (700, room), groups=n, group=32)
         tape.step(metal.kernel("lookup"), [scores, totals, metal.array(asks), answers], (vocabulary // 8,), threads=50, group=1)
         metal.submit(tape).wait()
-        assert ((texts.np[:n, 1] == -1) == broken).all() and (rows.np[:, 1] == 1).all()
+        assert ((chosen.np[:n] == -1) == broken).all()
         assert (np.isfinite(answers.np[:, 1]) == ~broken[asks[:, 0]]).all()
 
 
@@ -105,10 +105,10 @@ def drawn(scores: np.ndarray, choices: np.ndarray) -> np.ndarray:
     n, blocks = len(choices), len(scores) // 64
     tops = np.full((n, 512), -2e30, np.float32)
     tops[:, :blocks] = scores.reshape(blocks, 64).max(-1)
-    rows, texts, tape = metal.array(np.stack([np.arange(n), np.zeros(n), np.zeros(n)], 1).astype(np.int32)), metal.empty((n, 2), np.int32), metal.Tape()
-    tape.step(metal.kernel("choose", S_PARTS=1), [metal.array(to_tiles(np.tile(scores, (n, 1)))), metal.array(tops), rows, metal.array(choices), metal.empty((n, blocks * 2), np.uint32), texts], (blocks, 512, 2), groups=n, group=32)
+    rows, chosen, tape = metal.array(np.stack([np.arange(n), np.zeros(n), np.zeros(n)], 1).astype(np.int32)), metal.empty(n, np.int32), metal.Tape()
+    tape.step(metal.kernel("choose", S_PARTS=1), [metal.array(to_tiles(np.tile(scores, (n, 1)))), metal.array(tops), rows, metal.array(choices), chosen], (blocks, 512, 2), groups=n, group=32)
     metal.submit(tape).wait()
-    return texts.np[:, 1]
+    return chosen.np
 
 
 def test_tiny_chance() -> None:
@@ -149,12 +149,11 @@ def test_choose(piece: tuple[int, int, bool, int]) -> None:
     how = np.zeros(slots, CHOICE)
     how["heat"], how["top_p"], how["top_k"] = rng.choice([0, 0.6, 1.0, 3.0], slots), rng.choice([0.5, 0.95, 1.0], slots), rng.choice([0, 1, 20, 64], slots)
     how["penalty"], how["seed"] = rng.choice([0, 1.5], slots), rng.integers(0, 2**32, (slots, 2))
-    how["forced"][slot[3]] = position[3] + 2
     how["heat"][slot[5:7]], how["top_p"][slot[5:7]], how["top_k"][slot[5:7]] = 1, 0, (20, 0)
     said = rng.random((slots, vocabulary)) < 0.3
     seen = metal.array(np.packbits(said, axis=1, bitorder="little").view(np.uint32))
     rows, choices = metal.array(np.stack([slot, position, np.zeros(n)], 1).astype(np.int32)), metal.array(how)
-    texts, lines = metal.array(np.full((slots, length), 7, np.int32)), -(-n // (8 * r)) * r
+    chosen, lines = metal.empty(slots, np.int32), -(-n // (8 * r)) * r
     scores, tops, tape = metal.empty((lines * 8, vocabulary)), metal.array(np.full((lines * 8, room), -2e30, np.float32)), metal.Tape()
     full_rows = metal.empty((lines * 8, 3), np.int32)
     full_rows.np[:] = -1
@@ -162,14 +161,100 @@ def test_choose(piece: tuple[int, int, bool, int]) -> None:
     xs = metal.array(to_tiles(np.pad(x, ((0, lines * 8 - n), (0, 0)))))
     tape.step(metal.kernel(f"dense_{r}{c}", D_SPLIT=False, D_NORM=False, D_ADD=False, D_GLU=False, D_HEAD=True), [xs, packed(w), xs, xs, scores, tops, full_rows, choices, seen], (k // 8, vocabulary // 8, lines, 0.0, room),
               **spread(piece, lines, vocabulary))
-    tape.step(metal.kernel("choose", S_PARTS=room // 512), [scores, tops, full_rows, choices, seen, texts], (vocabulary // 64, room, length), groups=n, group=32)
+    tape.step(metal.kernel("choose", S_PARTS=room // 512), [scores, tops, full_rows, choices, chosen], (vocabulary // 64, room, length), groups=n, group=32)
     metal.submit(tape).wait()
     exact = x.astype(np.float32) @ w.astype(np.float32).T - said[slot] * how["penalty"][slot][:, None]
     got = from_tiles(scores.np, n, vocabulary)
     assert np.abs(got - exact).max() < 1e-4
     for i in range(n):
-        want = 7 if i == 3 else reference(got[i], how[slot[i]], position[i])
-        token = texts.np[slot[i], position[i] + 1]
-        assert token == want, (i, how[slot[i]])
-        assert seen.np[slot[i], token // 32] >> (token % 32) & 1
-    assert (full_rows.np[:n, 1] == position + 1).all()
+        assert chosen.np[i] == reference(got[i], how[slot[i]], position[i]), (i, how[slot[i]])
+
+
+def test_amend() -> None:
+    """A guessed token gets the penalty in the rows after it, but only once and not if the text contains it already."""
+    vocabulary, room, length = 64 * 20, 512, 30
+    scores = rng.normal(size=(12, vocabulary)).astype(np.float32)
+    tops = np.full((12, room), -2e30, np.float32)
+    tops[:, :20] = scores.reshape(12, 20, 64).max(-1)
+    texts, said, choices = rng.integers(0, vocabulary, (3, length)).astype(np.int32), np.zeros((3, vocabulary), bool), np.zeros(3, CHOICE)
+    choices["penalty"] = 1.5, 0, 2
+    texts[0, 10:15], texts[2, 5:9] = (7, 900, 7, 64, 63), (100, 1279, 0, 5)
+    said[0, 64], said[2, 0] = True, True
+    rows = np.array([(0, 9, 0), (0, 10, 1), (0, 11, 2), (0, 12, 3), (0, 13, 4), (0, 14, 5), (1, 4, 0), (1, 5, 1), (2, 5, 1), (2, 6, 2), (2, 8, 4), (-1, 0, 0)], np.int32)
+    new = {1: {7}, 2: {7, 900}, 3: {7, 900}, 4: {7, 900}, 5: {7, 900, 63}, 8: {100}, 9: {100, 1279}, 10: {100, 1279, 5}}
+    want = scores.copy()
+    for row, tokens in new.items():
+        want[row, list(tokens)] -= choices["penalty"][rows[row, 0]]
+    a, b, tape = metal.array(to_tiles(np.pad(scores, ((0, 4), (0, 0))))), metal.array(tops), metal.Tape()
+    tape.step(metal.kernel("amend"), [a, b, metal.array(rows), metal.array(choices), metal.array(np.packbits(said, axis=1, bitorder="little").view(np.uint32)), metal.array(texts)],
+              (20, room, length), groups=12, group=32)
+    metal.submit(tape).wait()
+    assert (from_tiles(a.np, 12, vocabulary) == want).all() and (b.np[:, :20] == want.reshape(12, 20, 64).max(-1)).all()
+
+
+def test_settle() -> None:
+    """Which of the chosen tokens count: all up to the first wrong guess, and the one that takes its place."""
+    length, blocks, never = 20, 2, 2**31 - 1
+    texts = np.tile(np.arange(100, 100 + length, dtype=np.int32), (6, 1))
+    parts = [(0, 0, 4, 5, 0), (1, 4, 4, 5, 0), (2, 8, 1, 5, 0), (3, 9, 4, 5, 0), (4, 13, 3, 5, 0), (5, 16, 3, 5, 0), (-1, 0, 0, 0, 0)]
+    chosen = np.array([106, 107, 3, 4, 106, 107, 108, 9, 1, 0, 1, 2, 3, -1, 5, 6, 106, 2, 4], np.int32)
+    choices = np.zeros(6, CHOICE)
+    choices["forced"][3] = 8  # text 3: places 6 and 7 are given
+    failed = np.array([never, never, never, 6, 5, 7], np.int32)  # text 5 failed in a row that does not count
+    b = [metal.array(v) for v in (np.array(parts, np.int32), chosen, choices, np.zeros((6, blocks * 2), np.uint32), texts, np.zeros(6, np.int32), failed)]
+    tape = metal.Tape()
+    tape.step(metal.kernel("settle"), b, (blocks, 512, length), threads=7, group=1)
+    metal.submit(tape).wait()
+    assert b[5].np.tolist() == [8, 9, 6, 8, 6, 7]
+    want = [[106, 107, 3], [106, 107, 108, 9], [1], [106, 107, 2], [-1], [106, 2]]
+    for slot, tokens in enumerate(want):
+        end = 6 + len(tokens)
+        assert b[4].np[slot, 6:end].tolist() == tokens and (b[4].np[slot, end:] == texts[slot, end:]).all()
+        assert set(np.flatnonzero(np.unpackbits(b[3].np[slot].view(np.uint8), bitorder="little"))) == {t for t in tokens if t >= 0}
+    assert b[6].np.tolist() == [never, never, never, 6, 5, never]
+
+
+def test_find_and_deal() -> None:
+    """Where the end of a text stood before, and which guesses get the free rows."""
+    slots, length = 9, 700
+    texts, last = rng.integers(0, 6, (slots, length)).astype(np.int32), rng.integers(1, length - 20, slots).astype(np.int32)
+    last[0], last[1] = 0, 600
+    texts[1, 500:601] = texts[1, 100:201]  # longer than what is compared
+    turns = [(slot, 0, length) for slot in range(slots)]
+    turns[4], turns[5] = (4, 0, last[4] + 1), (5, 0, last[5] + 3)  # at its limit; room for two more
+    turns = np.array([*turns, *[(-1, -1, -1)] * 7], np.int32)
+    b = {name: metal.array(v) for name, v in dict(turns=turns, last=last, texts=texts, found=np.zeros((16, 2), np.int32), chances=_chances(), parts=np.zeros((16, 5), np.int32), rows=np.zeros((24, 3), np.int32), tally=np.zeros(LEVELS + 1, np.int32)).items()}
+    tape = metal.Tape()
+    tape.step(metal.kernel("find"), [b[n] for n in ("turns", "last", "texts", "found")], (length,), groups=16, group=256, scratch=32)
+    tape.step(metal.kernel("deal"), [b[n] for n in ("turns", "last", "texts", "found", "chances", "parts", "rows", "tally")], (16, 24, STEPS, length), threads=1, group=1)
+    metal.submit(tape).wait()
+
+    guesses, chances = [], _chances()
+    for slot in range(slots):
+        text, end = texts[slot].tolist(), last[slot]
+        def match(i: int) -> int:
+            n = 0
+            while n < LONGEST and n <= i and text[i - n] == text[end - n]:
+                n += 1
+            return n
+        size, place = max(((match(i), i) for i in range(end)), default=(0, 0))
+        assert b["found"].np[slot].tolist() == [size, place if size else 0]
+        line = text[: end + 1]
+        for n in range(1, min(STEPS, turns[slot, 2] - 1 - end) if size else 0):
+            line.append(line[place + n])
+            guesses.append((-int(chances[size, n]), slot, n, line[end + n]))
+    texts_in = [slot for slot in range(slots) if turns[slot, 2] - 1 > last[slot]]
+    given = {(slot, n): token for chance, slot, n, token in sorted(guesses)[: 24 - len(texts_in)] if chance}
+    parts, rows, at = b["parts"].np, b["rows"].np, 0
+    counts = [(slot in texts_in) + sum(s == slot for s, _ in given) for slot in range(slots)]
+    assert STEPS in counts
+    for slot in sorted(range(slots), key=lambda slot: counts[slot] != STEPS):  # those with all 8 rows first
+        count = counts[slot]
+        assert parts[slot].tolist() == [slot, at, count, last[slot], 0]
+        for n in range(count):
+            assert rows[at + n].tolist() == [slot, last[slot] + n, n]
+            assert n == 0 or b["texts"].np[slot, last[slot] + n] == given[slot, n]
+        at += count
+    assert (rows[at:, 0] == -1).all() and (parts[slots:, 2] == 0).all() and at == 24
+    assert b["tally"].np[0] == sum(int(chances[b["found"].np[slot, 0], n]) for slot, n in given)
+    assert b["tally"].np[1:].tolist() == np.bincount([-chance for chance, *_ in guesses], minlength=LEVELS + 1)[1:].tolist()

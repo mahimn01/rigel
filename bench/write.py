@@ -18,10 +18,10 @@ args = parser.parse_args()
 n, h = args.rows, args.history
 model, tokenizer = prepare(args, args.burst * args.bursts)
 
-times = []
+times, model.last.np[:n] = [], h
 for burst in range(args.bursts):
     at = h + burst * args.burst
-    times.append(model.write([(slot, at, h) for slot in range(n)], (at + args.burst) // 256 + 1, args.burst).wait() / args.burst * 1e3)
+    times.append(model.write([(slot, h, model.length) for slot in range(n)], (at + args.burst) // 256 + 1, args.burst).wait() / args.burst * 1e3)
 print("GPU ms per step, burst by burst: " + " ".join(f"{t:.2f}" for t in times))
 print(f"best {min(times):.2f} ms = {n / min(times) * 1e3:,.0f} tokens/s; median {np.median(times):.2f} ms = {n / np.median(times) * 1e3:,.0f} tokens/s")
 for slot in range(min(n, 2)):

@@ -4,7 +4,7 @@
 // out and noting the block's next best gives the second, and so on. That is exact and never sorts the vocabulary.
 // Each thread looks after a few neighbouring stretches of 16 blocks and remembers the best of each stretch.
 // Without a top-k, draw() goes through all tokens instead.
-// Further down: looking up the scores of given tokens instead of choosing one.
+// Further down: filing the tokens, and looking up the scores of given tokens instead of choosing one.
 
 struct Choose {
   int blocks;  // vocabulary / 64
@@ -81,10 +81,33 @@ inline int draw(device const float2* scores, int blocks, Choice how, float best,
   return fallback;
 }
 
-// One SIMD group per row. Also moves the row on to the next position.
-[[kernel]] void choose(device const float2* scores [[buffer(0)]], device float* tops [[buffer(1)]], device Row* rows [[buffer(2)]],
-                       device const Choice* choices [[buffer(3)]], device uint* seen [[buffer(4)]], device int* texts [[buffer(5)]],
-                       constant Choose& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+// The penalty of guessed tokens. The scores of a row only know what is certain about its text; if the guesses up to this row
+// are right, it contains them, too. One SIMD group per row.
+[[kernel]] void amend(device float2* scores [[buffer(0)]], device float* tops [[buffer(1)]], device const Row* rows [[buffer(2)]],
+                      device const Choice* choices [[buffer(3)]], device const uint* seen [[buffer(4)]], device const int* texts [[buffer(5)]],
+                      constant Choose& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+  const Row me = rows[row];
+  if (me.slot < 0) return;
+  const float penalty = choices[me.slot].penalty;
+  if (penalty == 0) return;
+  scores += (row / 8) * p.blocks * 256 + (lane / 4) * 32 + holder(row % 8, (lane % 4) * 2);
+  device const int* text = texts + me.slot * p.length + me.position;
+  for (int n = 0; n < me.guesses; n++) {
+    const int token = text[-n], block = token / 64;
+    bool done = seen[me.slot * p.blocks * 2 + token / 32] >> (token % 32) & 1;
+    for (int i = 0; i < n; i++) done = done || text[-i] == token;
+    if (done) continue;
+    const float2 v = scores[block * 256] - penalty * float2(block * 64 + lane * 2 + int2(0, 1) == token);
+    scores[block * 256] = v;
+    const float top = simd_max(max(v.x, v.y));
+    if (lane == 0) tops[row * p.room + block] = top;
+  }
+}
+
+// One SIMD group per row.
+[[kernel]] void choose(device const float2* scores [[buffer(0)]], device float* tops [[buffer(1)]], device const Row* rows [[buffer(2)]],
+                       device const Choice* choices [[buffer(3)]], device int* chosen [[buffer(4)]],
+                       constant Choose& p [[buffer(5)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   const Row me = rows[row];
   if (me.slot < 0) return;
   const Choice how = choices[me.slot];
@@ -92,7 +115,7 @@ inline int draw(device const float2* scores, int blocks, Choice how, float best,
   scores += (row / 8) * p.blocks * 256 + (lane / 4) * 32 + holder(row % 8, (lane % 4) * 2);
   device float4* stretches = (device float4*)(tops + row * p.room) + lane * S_PARTS * 4;
   if (simd_any(any((as_type<uint2>(scores[0]) & 0x7f800000) == 0x7f800000))) {  // looks at the bits, because the compiler assumes that all numbers are finite
-    if (lane == 0) texts[me.slot * p.length + me.position + 1] = BROKEN, rows[row].position = me.position + 1;
+    if (lane == 0) chosen[row] = BROKEN;
     return;
   }
 
@@ -158,13 +181,26 @@ inline int draw(device const float2* scores, int blocks, Choice how, float best,
     const float most = simd_max(max(worth.x, worth.y));
     next = simd_min(worth.x == most ? token.x : worth.y == most ? token.y : none);
   }
-  if (lane == 0) {
-    device int* text = texts + me.slot * p.length + me.position + 1;
-    if (me.position + 1 < how.forced) next = *text;
-    else *text = next;
-    seen[me.slot * p.blocks * 2 + next / 32] |= 1u << (next % 32);
-    rows[row].position = me.position + 1;
+  if (lane == 0) chosen[row] = next;
+}
+
+// Files the chosen tokens of each text. As long as a guess is the token that has just been chosen for its place, the row
+// after it has worked with the right text, and its choice counts, too. What the first wrong guess has led to is dropped.
+[[kernel]] void settle(device const Segment* parts [[buffer(0)]], device const int* chosen [[buffer(1)]], device const Choice* choices [[buffer(2)]],
+                       device uint* seen [[buffer(3)]], device int* texts [[buffer(4)]], device int* last [[buffer(5)]], device int* failed [[buffer(6)]],
+                       constant Choose& p [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+  const Segment me = parts[id];
+  if (me.count <= 0) return;
+  device int* text = texts + me.slot * p.length + me.position + 1;
+  int n = 0;
+  for (bool right = true; right; n++) {
+    const int token = me.position + 1 + n < choices[me.slot].forced ? text[n] : chosen[me.row + n];
+    right = n + 1 < me.count && text[n] == token;
+    text[n] = token;
+    if (token >= 0) seen[me.slot * p.blocks * 2 + token / 32] |= 1u << (token % 32);
   }
+  last[me.slot] = me.position + n;
+  if (failed[me.slot] >= me.position + n && failed[me.slot] < me.position + me.count) failed[me.slot] = 0x7fffffff;  // that was a wrong guess
 }
 
 // ---------- Looking up scores ----------
@@ -201,10 +237,10 @@ struct Measure {
   answers[id] = float2(v, v - totals[asks[id].x].x);
 }
 
-// Log-probability of the token that was just chosen for each row, and the entropy of that choice.
+// Log-probability of the token that now follows each row, and the entropy of that choice.
 [[kernel]] void note(device const float* scores [[buffer(0)]], device const float2* totals [[buffer(1)]], device const Row* rows [[buffer(2)]],
                      device const int* texts [[buffer(3)]], device float2* logs [[buffer(4)]], constant Choose& p [[buffer(5)]], uint row [[thread_position_in_grid]]) {
   if (rows[row].slot < 0) return;
-  const int at = rows[row].slot * p.length + rows[row].position;
+  const int at = rows[row].slot * p.length + rows[row].position + 1;
   logs[at] = float2(scores[tiled(row, max(texts[at], 0), p.blocks * 8)] - totals[row].x, totals[row].y);
 }

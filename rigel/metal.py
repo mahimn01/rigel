@@ -279,6 +279,8 @@ class Ticket:
     def __init__(self, tapes: list[Tape], repeats: int, queue: int) -> None:
         self.ident, self.keep, self.seconds = C.c_int64(-1), tapes, None  # -1: not sent yet
         self.answers: Buffer | None = None  # what the work was asked for; see Model.read
+        self.places: Buffer | None = None  # where the texts end afterwards, and what could be guessed; see Model.write
+        self.levels: Buffer | None = None
         n = len(tapes)
         _checked(core().rg_submit((C.c_int32 * n)(*(t.id for t in tapes)), n, repeats, queue, C.byref(self.ident)))
 

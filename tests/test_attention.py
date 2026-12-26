@@ -52,26 +52,29 @@ class Kernels:
         self.table = metal.array(rng.permutation(slots * pages).reshape(slots, pages).astype(np.int32))
         self.angles, self.q_scale, self.k_scale = (metal.array(v) for v in (layer.angles, layer.q_scale, layer.k_scale))
         self.at, self.failed = np.zeros(slots, np.int32), metal.array(np.full(slots, 9999, np.int32))
-        self.set = dict(A_DIM=layer.dim, A_TURN=layer.turn, A_NORM=layer.qwen, A_GATE=layer.qwen, A_SMALL=bits == 8)
+        self.set = dict(A_DIM=layer.dim, A_TURN=layer.turn, A_NORM=layer.qwen, A_GATE=layer.qwen, A_SMALL=bits == 8, A_MIXED=False)
         self.fixed = np.array([layer.heads, layer.width // 8, pages, pages], np.int32).tobytes() + np.array([layer.factor, 1e-6], np.float32).tobytes()
 
     def keep(self, tape: metal.Tape, x: metal.Buffer, rows: metal.Buffer) -> None:
         tape.step(metal.kernel("attention_keep", **self.set), [x, rows, self.table, self.angles, self.k_scale, self.keys, self.values, self.failed], self.fixed,
                   groups=(len(rows.np), self.layer.kvs), group=32)
 
-    def step(self, x: np.ndarray, slots: list[int]) -> np.ndarray:
-        n, layer, h = len(x), self.layer, self.history
-        rows = metal.array(np.stack([slots, self.at[slots], np.zeros(n)], 1).astype(np.int32))
+    def step(self, x: np.ndarray, slots: list[int], mixed: bool = False) -> np.ndarray:
+        """One pass of writing. mixed: a slot may come several times in a row, for neighbouring tokens."""
+        n, layer, h, settings = len(x), self.layer, self.history, self.set | dict(A_MIXED=mixed)
+        rows = metal.array(np.stack([slots, [self.at[slot] + slots[:i].count(slot) for i, slot in enumerate(slots)], np.zeros(n)], 1).astype(np.int32))
         xs, tape = metal.array(to_tiles(x)), metal.Tape()
         scores, peaks, totals = metal.empty((n, layer.kvs, 4, h * PAGE)), metal.empty((n, layer.kvs, h, 4)), metal.empty((n, layer.kvs, h, 4))
         parts, y = metal.empty((n, layer.kvs, h, layer.dim, 4)), metal.empty((-(-n // 8) * 8, layer.heads * layer.dim), np.float16)
         self.keep(tape, xs, rows)
         grid = (n, layer.kvs, h)
-        tape.step(metal.kernel("attention_match", **self.set), [xs, rows, self.table, self.angles, self.q_scale, self.keys, scores, peaks], self.fixed, groups=grid, group=256, scratch=266 * 16)
-        tape.step(metal.kernel("attention_read", **self.set), [rows, self.table, self.values, scores, peaks, parts, totals], self.fixed, groups=grid, group=256, scratch=4128)
-        tape.step(metal.kernel("attention_merge", **self.set), [xs, rows, parts, totals, y], self.fixed, threads=(n, layer.kvs, layer.dim), group=(1, 1, 32))
+        if mixed:
+            tape.step(metal.kernel("attention_scan", **settings), [xs, rows, self.table, self.angles, self.q_scale, self.keys, self.values, y], self.fixed, groups=(n // 8, layer.kvs), group=512, scratch=26624)
+        tape.step(metal.kernel("attention_match", **settings), [xs, rows, self.table, self.angles, self.q_scale, self.keys, scores, peaks], self.fixed, groups=grid, group=256, scratch=266 * 16)
+        tape.step(metal.kernel("attention_read", **settings), [rows, self.table, self.values, scores, peaks, parts, totals], self.fixed, groups=grid, group=256, scratch=4128)
+        tape.step(metal.kernel("attention_merge", **settings), [xs, rows, parts, totals, y], self.fixed, threads=(n, layer.kvs, layer.dim), group=(1, 1, 32))
         metal.submit(tape).wait()
-        self.at[slots] += 1
+        np.add.at(self.at, [slot for slot in slots if slot >= 0], 1)
         return from_tiles(y.np, n, layer.heads * layer.dim)
 
     def scan(self, texts: list[np.ndarray], slots: list[int]) -> list[np.ndarray]:
@@ -114,3 +117,24 @@ def test_read_then_write(qwen: bool, bits: int) -> None:
         print(f"{bits} bits: off by {off[0]:.1e} on the whole, {off[1]:.1e} at most")
         assert off[0] < (1e-3 if bits == 16 else 1.5e-2) and off[1] < (4e-3 if bits == 16 else 3e-2)
     assert (gpu.failed.np == 9999).all()
+
+
+@pytest.mark.parametrize("bits", [16, 8])
+@pytest.mark.parametrize("qwen", [True, False])
+def test_several_rows_per_text(qwen: bool, bits: int) -> None:
+    """Writing with guesses: texts that fill 8 rows and texts that do not, in one pass."""
+    layer, slots, starts = Layer(qwen), [2] * 8 + [0] * 8 + [3] * 3 + [1] + [4] * 2 + [-1] * 2, {0: 250, 1: 0, 2: 300, 3: 511, 4: 7}
+    gpu = Kernels(layer, 5, 3, bits)
+    texts = {slot: (rng.normal(size=(start + 8, layer.width)) * 1.5).astype(np.float16) for slot, start in starts.items()}
+    for slot, start in starts.items():
+        if start:
+            gpu.scan([texts[slot][:start]], [slot])
+    x = np.concatenate([*[texts[slot][starts[slot] :][: slots.count(slot)] for slot in (2, 0, 3, 1, 4)], np.zeros((2, layer.width), np.float16)])
+    got, at = gpu.step(x, slots, mixed=True), 0
+    for slot in (2, 0, 3, 1, 4):
+        count, start = slots.count(slot), starts[slot]
+        want = layer.reference(texts[slot][: start + count])[start:]
+        off = np.linalg.norm(got[at : at + count] - want) / np.linalg.norm(want)
+        print(f"{bits} bits, {count} rows after {start} tokens: off by {off:.1e}")
+        assert off < (2e-3 if bits == 16 else 2.5e-2)
+        at += count

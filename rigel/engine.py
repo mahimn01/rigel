@@ -4,10 +4,12 @@
   results = engine.run([Job(prompt, most=8192, how=Sampling(0.6, 0.95, 20, penalty=1.5), stops={248046}) for prompt in prompts])
   results = engine.run([Job(prompt, asks=after(prompt, letters)) for prompt in prompts])  # only the scores of a few words
 
-Each text gets a slot. New texts are read first; all texts that are ready then write one token per step together. When a
-text ends, the next one takes its slot. The GPU chooses the tokens itself, so the next step is already queued while this
-program looks at the last one. What several prompts have in common at their start is read only once: ten answers to one
-prompt, or ten questions about one document, need little more reading than one.
+Each text gets a slot. New texts are read first; all texts that are ready then write together, step by step. When a text
+ends, the next one takes its slot. The GPU chooses the tokens itself, so the next step is already queued while this
+program looks at the last one. With few texts the GPU also guesses what comes next where a text repeats itself, and calculates
+some of these guesses in the same step: if they are right, the text gets several tokens at once. Guesses never change what a text says,
+apart from rounding (see 50_guess.metal). What several prompts have in common at their start is read only once: ten answers
+to one prompt, or ten questions about one document, need little more reading than one.
 
 Each text has its own random numbers, so what it writes does not depend on which other texts run next to it, except
 through rounding: batches of different sizes take different routes through the GPU. That seldom matters with
@@ -35,10 +37,10 @@ import numpy as np
 from . import metal
 from .beginnings import common
 from .layout import pad8
-from .model import NEVER, PAGE, Model
+from .model import LEVELS, NEVER, PAGE, STEPS, Model
 from .weights import Files
 
-TOO_LARGE = "a number inside the model became too large for 16 bits; this model cannot run here"
+TOO_LARGE = "a number inside the model became too large for 16 bits. With --exact (in Python history_bits=16) rigel keeps fewer numbers in 16 bits. If that fails, too, this model cannot run here"
 
 
 @dataclass(frozen=True)
@@ -90,7 +92,8 @@ class Result:
 
 class _Text:
     """A node that has a slot. `known` tokens are in the slot, `read` of them are in the model's memory; if they differ by
-    one, the text can write. These counts include the steps that are still on their way."""
+    one, the text can write. These counts include the steps that are still on their way, with one token each. Where the GPU
+    has guessed right there are more, which shows only when a step is done."""
 
     def __init__(self, node: _Node, slot: int, room: int) -> None:
         self.node, self.slot, self.room = node, slot, room  # room: pages it may need in the end
@@ -98,6 +101,7 @@ class _Text:
         self.first = len(job.prompt)
         self.known = self.sure = self.first + len(node.kept)  # sure: those this program has seen
         self.read = self.base = 0  # base: tokens in the complete recurrent state
+        self.least = self.most = 0  # tokens that the steps on their way will add
         self.limit = self.first + min(job.most, job.pause if job.pause and len(node.kept) < job.pause else job.most)
         self.pages: list[int] = []  # texts with the same beginning share pages
         self.asks = deque(sorted(range(len(job.asks)), key=lambda i: job.asks[i][0]))  # those still to be sent
@@ -124,12 +128,14 @@ class _Node:
 class Engine:
     AHEAD = 2  # submissions on their way at the same time
     CHANCES, REST = 10, 5.0  # how often a call starts anew at most when macOS stops the GPU, and seconds to wait before
+    FEW = 8  # guess with so many texts at most: with more, those that repeat themselves end early and leave the others in small, slow groups
+    LOOKING, BREAK = 1.09, 16  # how much longer a step takes that looks for guesses, and how rarely one does while that does not pay
 
-    def __init__(self, source: Files | str | Path, *, slots: int = 32, length: int = 8192, pages: int | None = None, rows: int | None = None, history_bits: int = 8, logs: bool = False) -> None:
-        """See Model for the arguments."""
+    def __init__(self, source: Files | str | Path, *, slots: int = 32, length: int = 8192, pages: int | None = None, rows: int | None = None, history_bits: int = 8, logs: bool = False, guess: bool = True) -> None:
+        """guess: guess ahead, see above. See Model for the other arguments."""
         self.model = Model(source, slots=slots, length=length, pages=pages, rows=rows, history_bits=history_bits, logs=logs)
         self.gpu_seconds, self.tokens_read = 0.0, 0  # so far: time the GPU has spent, tokens of prompts it has read
-        self.slots, self.pages = self.model.slots, self.model.pages  # what may be used of them
+        self.slots, self.pages, self.guess = self.model.slots, self.model.pages, guess  # slots, pages: what may be used of them
         self._fresh()
 
     def reserve(self, slots: int, length: int, pages: int | None = None, keep: bool = True) -> None:
@@ -162,7 +168,10 @@ class Engine:
         self.model.first.clear()
         self.sent = self.done = 0  # submissions
         self.cooling: deque[tuple[int, _Text]] = deque()  # ended texts whose memory the GPU may still be using
-        self.flying: deque[tuple[metal.Ticket, list[tuple[_Text, int, int]], list[tuple[_Text, int]]]] = deque()
+        self.flying: deque[tuple[metal.Ticket, list[tuple[_Text, int, int, int]], list[tuple[_Text, int]]]] = deque()
+        self.levels, self.looks = np.zeros(LEVELS + 1), 0  # guesses of each level per text and step, on average; how often they were counted
+        self.hoped = self.gained = 50.0  # tokens that guesses have promised, and brought; old ones count less and less
+        self.rows, self.idle = 0, -1  # rows of the last step that guessed; submissions since then
 
     # ---------- Running jobs ----------
 
@@ -309,7 +318,8 @@ class Engine:
                 self._grow(text, source.known)  # a page of its own for what does not fill one
                 self.copies[0].append((source.slot, text.slot))
                 self.copies[1].extend(zip(source.pages[len(pages) :], text.pages[len(pages) :]))
-        m.texts.np[text.slot, text.read : text.known] = [*job.prompt, *node.kept][text.read :]
+        m.texts.np[text.slot, : text.known] = [*job.prompt, *node.kept]  # the beginning, too: guesses look there
+        m.last.np[text.slot] = text.known - 1
         m.seen.np[text.slot] = 0
         if m.logs:
             m.logs.np[text.slot] = np.nan  # stays so for tokens that `then` adds
@@ -354,28 +364,47 @@ class Engine:
                 writes = text.known < text.limit
                 if writes:
                     choose.append(len(parts) - 1)
-                reads.append((text, text.known, int(writes)))
+                reads.append((text, text.limit, int(writes), int(writes)))
                 text.known += writes
+                text.least = text.most = int(writes)
         if parts:
             self._sent(self.model.read(parts, choose, asks, self.slots), reads, asked)
         return bool(parts)
 
     def _send_writing(self, texts: list[_Text]) -> bool:
-        """The next token (or the next few) of all texts that are ready."""
+        """The next token (or the next few) of all texts that are ready. The GPU lets a text that has reached its limit rest."""
         ready = [t for t in texts if not t.over and t.known - t.read == 1 and t.known < t.limit]
         if not ready:
             return False
-        tokens = min(max(1, round(0.008 / self.model.seconds(len(ready)))), 8, *(t.limit - t.known for t in ready))  # not too little work at once
+        rows = self._width(len(ready)) if self.guess and len(ready) <= self.FEW else None
+        steps = min(max(1, round(0.008 / self.model.seconds(rows or len(ready)))), 8, max(t.limit - t.known for t in ready))  # not too little work at once
+        most = steps * (STEPS if rows else 1)
         for text in ready:
-            self._grow(text, text.known + tokens - 1)
-        ticket = self.model.write([(t.slot, t.known - 1, t.base) for t in ready], max(len(t.pages) for t in ready), tokens)
-        self._sent(ticket, [(t, t.known, tokens) for t in ready])
-        for text in ready:
-            text.read += tokens
-            text.known += tokens
+            text.least += steps
+            text.most += most
+            text.known = min(text.limit, text.sure + text.least)
+            text.read = text.known - 1
+            self._grow(text, min(text.limit, text.sure + text.most) - 1)
+        ticket = self.model.write([(t.slot, t.base, t.limit) for t in ready], max(len(t.pages) for t in ready), steps, rows)
+        self._sent(ticket, [(t, t.limit, steps, most) for t in ready])
         return True
 
-    def _sent(self, ticket: metal.Ticket, news: list[tuple[_Text, int, int]], asked: list[tuple[_Text, int]] = []) -> None:
+    def _width(self, texts: int) -> int | None:
+        """How many rows to calculate per step: as many as promise the most tokens per second. The best guesses come first, so
+        each further row brings less, but costs as much as the one before. None: guessing is not worth looking for guesses.
+        Then it is tried again from time to time, because texts change."""
+        guesses = self.levels[:0:-1] * texts
+        right = guesses * np.arange(LEVELS, 0, -1) / LEVELS * (self.gained + 1) / (self.hoped + 1)
+        speed = lambda rows: (texts + np.interp(rows - texts, [0, *guesses.cumsum()], [0, *right.cumsum()])) / self.model.seconds(rows)
+        most = self.model.widest(self.slots)  # not those of the model, which may have more slots from an earlier call
+        best = max(range(most, pad8(texts) - 1, -8), key=speed)  # of two that are equally good the larger one
+        if not pad8(texts) <= self.rows <= most or speed(best) > 1.02 * speed(self.rows):  # stay, if there is little to win
+            self.rows = best
+        self.idle = 0 if speed(self.rows) > texts / self.model.seconds(texts) * self.LOOKING else (self.idle + 1) % self.BREAK
+        return None if self.idle else self.rows
+
+    def _sent(self, ticket: metal.Ticket, news: list[tuple[_Text, int, int, int]], asked: list[tuple[_Text, int]] = []) -> None:
+        """news: (text, its limit, how many tokens it gets at least, and at most)."""
         self.flying.append((ticket, news, asked))
         self.sent += 1
 
@@ -390,9 +419,12 @@ class Engine:
             text.answers[i] = tuple(answer)
             if not math.isfinite(answer[1]):
                 raise FloatingPointError(TOO_LARGE)
-        for text, at, count in news:
-            if text.over:
+        for i, (text, limit, count, most) in enumerate(news):
+            if text.over or text.limit != limit:  # it has ended or paused since, and got nothing from these steps that counts
                 continue
+            text.least, text.most, at = text.least - count, text.most - most, text.sure
+            if ticket.places:
+                count = int(ticket.places.np[i]) + 1 - at
             new = self.model.texts.np[text.slot, at : at + count].tolist()
             stop = next((i for i, token in enumerate(new) if token in text.job.stops or token < 0), None)
             read = at + (max(count - 1, 0) if stop is None else stop)  # so many tokens led to what counts; those after its end may fail
@@ -401,13 +433,20 @@ class Engine:
             if text.node.nexts:
                 continue
             text.node.start, text.sure = text.node.start or now, at + count
+            text.known = min(limit, text.sure + text.least)
+            text.read = text.known - (count > 0)
             out.append((text, count if stop is None else stop + 1))
             if not count:
                 self._end(text, at, "read", now)
             elif stop is not None:
                 self._end(text, at + stop + 1, "stop", now)
-            elif at + count == text.limit:
+            elif at + count == limit:
                 self._at_limit(text, now)
+        if news and news[0][3] > (steps := news[0][2]):  # it has guessed
+            self.looks += 1
+            self.levels += (ticket.levels.np / (len(news) * steps) - self.levels) * max(0.2, 1 / self.looks)
+            self.hoped = 0.98 * self.hoped + ticket.levels.np[0] / LEVELS
+            self.gained = 0.98 * self.gained + sum(max(count - steps, 0) for _, count in out)  # without what came after the end of a text
         while self.cooling and self.cooling[0][0] <= self.done:
             text = self.cooling.popleft()[1]
             self.free_slots.append(text.slot)
@@ -426,10 +465,12 @@ class Engine:
         if text.known + len(added) >= limit:  # no room left to write anything after it
             return self._end(text, text.known, "length", now)
         self._known(added)
+        # Steps on their way may see `last` change, but a text at its limit gets no row from them, before the change or after it.
         self.model.texts.np[text.slot, text.known : text.known + len(added)] = added
         self._count(text, added)
         text.known = text.sure = text.known + len(added)
-        text.limit = limit
+        self.model.last.np[text.slot] = text.known - 1
+        text.limit, text.least, text.most = limit, 0, 0
 
     def _count(self, text: _Text, tokens: Collection[int]) -> None:
         """Marks tokens as written, for the penalty."""
