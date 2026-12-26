@@ -346,7 +346,7 @@ class Others:
     """Measures in the background how much of the GPU other programs use, and notes which other jobs of the queue run, so that
     a timing can be judged. It can miss a job that is shorter than the time between two looks."""
 
-    def __init__(self, every: float) -> None:
+    def __init__(self, every: float = EVERY) -> None:
         self.every, self.over = every, threading.Event()
         self.thread = threading.Thread(target=self._watch, daemon=True)
         self.first, self.start, self.used = clocks(), time.perf_counter(), {}

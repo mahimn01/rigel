@@ -628,6 +628,14 @@ def test_reserve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         gpu.reserve(script.pid)
 
 
+def test_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A script that measures by itself can judge its own time, without saying how often to look."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    monkeypatch.setattr(gpu, "clocks", lambda: {})
+    others = gpu.Others()
+    assert others.every == 5.0 and others.stop() == 0
+
+
 def test_held_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two scripts start two jobs each with `rigel run`, one before the script is entered and one after it. The four run one
     after the other, and not beside a job that has its turn already. One from elsewhere waits until both scripts have ended,
