@@ -9,8 +9,8 @@ How      macOS counts the GPU time of each program, whether it knows rigel or no
          Jobs that need the GPU run one after the other. A job that does not need it (share) runs beside them and beside others
          of its kind: for it (2) does not count, but it needs free processor cores. With `alone` nothing else from the queue
          runs at the same time, for timings.
-         A job that could start but for memory or cores keeps later ones from taking them, so small jobs cannot hold up a big
-         one for ever.
+         The first job that could start but for memory or cores keeps later ones from taking them, so small jobs cannot hold up
+         a big one for ever. The others in line do not, or many waiting jobs would leave a Mac idle that has room.
          No two jobs can wait for each other: one that has the GPU waits for nothing, and one that shares the Mac can, once it
          runs, only wait for the GPU, when it starts a job that needs it. That one waits for nothing but the GPU.
          The parts of macOS that draw the screen are left out. Next to a big job the count makes them look far too large:
@@ -189,19 +189,29 @@ def _before(mine: Path, job: dict) -> list[dict]:
 
 def _short(mine: Path, job: dict) -> list[str]:
     """What there is too little of for this job, in words: memory, or processor cores for a job that shares the Mac. What other
-    jobs have asked for and do not use yet counts as taken. So does what an earlier one waits for if nothing else keeps it.
+    jobs have asked for and do not use yet counts as taken. So does what the first of the earlier ones waits for that nothing but
+    this keeps, and what those take that can start now. The rest of them keep nothing: each will be the first one day.
     A job that another one has started does not ask: the other one has asked for both of them."""
     if _written(job.get("inside", "")):
         return []
     others, out = _others(mine, job), []
     running = [other for other in others if other["running"]]
-    ahead = [other for other in others if not other["running"] and not any(_apart(other, r) for r in running if not (other["theirs"] and r.get("script")))]
-    if job["need"]:
-        room = memory.left((family(*other["alive"]) if other["running"] else (), other["need"] * 2**30) for other in running + ahead if other.get("need") and not other["part"]) / 2**30
-        if room < job["need"]:
-            out.append(f"memory: {job['need']:g} GB needed, room for {max(room, 0):.1f} GB")
+    ahead = []  # those that nothing but memory or cores can keep from starting
+    for other in others:
+        if not other["running"] and not any(_apart(other, first) for first in running + ahead if not (other["theirs"] and first.get("script"))):
+            ahead.append(other)
+    room = memory.left((family(*other["alive"]), other["need"] * 2**30) for other in running if other.get("need") and not other["part"]) / 2**30
+    free = CORES - sum(other["cores"] for other in running if other.get("share"))
+    waits = False
+    for other in ahead:
+        need, cores = 0 if other["part"] else other.get("need", 0), other["cores"] if other.get("share") else 0
+        fits = need <= max(room, 0) and cores <= max(free, 0)
+        if fits or not waits:
+            room, free = room - need, free - cores
+        waits |= not fits
+    if job["need"] > max(room, 0):
+        out.append(f"memory: {job['need']:g} GB needed, room for {max(room, 0):.1f} GB")
     if job["share"] and (running or ahead):  # if nothing else is there, waiting would not help
-        free = CORES - sum(other["cores"] for other in running + ahead if other.get("share"))
         if free < job["cores"]:
             out.append(f"processor cores: {job['cores']} needed, {max(free, 0)} of {CORES} not promised to other jobs")
         elif (load := os.getloadavg()[0]) > 2 * CORES:
@@ -293,6 +303,8 @@ def turn(command: str, *, need: float = 0.0, quiet: float = 20.0, share: bool = 
     enough memory for both."""
     if share and alone:
         raise ValueError("a job that shares the Mac cannot be alone on it")
+    if not 0 <= need < float("inf"):
+        raise ValueError(f"a job cannot need {need} GB")
     me, before, part = _me(), os.environ.get(TURN), False
     mine, job = QUEUE / f"{me[2]}-{me[0]}.json", {"command": command, "since": time.time(), "running": False, "held": [me], "need": need,
                                                   "share": share, "alone": alone, "cores": min(max(cores, 1), CORES)}

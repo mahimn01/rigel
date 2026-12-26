@@ -291,6 +291,35 @@ def test_room_for_an_earlier_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert "1 earlier job(s), first: old" in gpu.obstacles(put(5, **mine), mine)[0]
 
 
+def test_only_the_first_keeps_its_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
+    """Three jobs wait for processor cores. Only what the first one needs is kept, so a later job for the GPU can run beside the one
+    that has the cores. A job that can start at once counts, too, wherever it stands in line."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    me = [os.getpid(), memory.born(os.getpid())]
+
+    def put(number: int, **job: object) -> Path:
+        gpu._write(tmp_path / f"{number}-1.json", {"command": f"job {number}", "since": 0, "running": False, "held": [me], "need": 0, "share": True, "alone": False, "cores": 3} | job)
+        return tmp_path / f"{number}-1.json"
+
+    put(0, running=True)  # one core is left
+    for number in 1, 2, 3:
+        put(number, need=4)
+    mine = {"need": 6, "share": False, "cores": 1}
+    assert gpu.obstacles(put(9, **mine), mine) == []  # 10 - 4
+    more = mine | {"need": 7}
+    assert "room for 6.0 GB" in gpu.obstacles(put(9, **more), more)[0]
+    small = {"need": 0, "share": True, "cores": 1}
+    assert "1 needed, 0 of 4" in gpu.obstacles(put(9, **small), small)[0]  # or the first one would never get its three
+    put(4, need=5, share=False)
+    beside = {"need": 0, "share": False, "cores": 1}
+    assert "1 earlier job(s), first: job 4" in gpu.obstacles(put(9, **beside), beside)[0]
+    (tmp_path / "1-1.json").unlink()
+    put(0, running=True, cores=1)  # now job 2 can start, and job 3 is the first that has to wait
+    big = small | {"need": 3}
+    found = gpu.obstacles(put(9, **big), big)
+    assert len(found) == 2 and "room for 2.0 GB" in found[0] and "1 needed, 0 of 4" in found[1]
+
+
 def test_memory_left(ten: dict) -> None:
     """What a program counts with is taken off once, and what it was promised only as far as it does not count with it yet."""
     gb = 2**30
@@ -377,8 +406,9 @@ def test_nested_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dic
 def test_any_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
     """Plays 3,000 small queues in which jobs of all kinds, from anywhere, come, start and end in any order. Two jobs that need the
     GPU never run at once, one that is alone is, promised memory and cores are never more than there are, no job that could
-    start is kept from it by one that came later, and in the end all of them have run: nobody waits in a circle."""
-    rng, jobs, families, seen = random.Random(3), [], {}, {"started": 0, "nested": 0, "held": 0}
+    start is kept from it by one that came later, the first job that lacks only memory or cores never lacks more of them because a
+    later one has started, and in the end all of them have run: nobody waits in a circle."""
+    rng, jobs, families, seen = random.Random(3), [], {}, {"started": 0, "nested": 0, "held": 0, "behind": 0}
     monkeypatch.setattr(gpu, "_jobs", lambda: [dict(job, alive=[job["pid"]]) for job in jobs])
     monkeypatch.setattr(gpu, "family", lambda *pids: set().union(*(families[pid] for pid in pids)))
     monkeypatch.setattr(gpu, "_written", lambda file: any(str(job["file"]) == file for job in jobs))
@@ -388,6 +418,11 @@ def test_any_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -
             return not any(other["running"] or other["file"] < job["file"] for other in jobs if other is not job)
         monkeypatch.setattr(gpu.os, "getpid", lambda: job["pid"])
         return not job["running"] and not gpu._before(job["file"], job) and not gpu._short(job["file"], job)
+
+    def lacks(job: dict) -> tuple[float, int]:
+        now, files = [other for other in jobs if other["running"] and other is not job], {str(other["file"]) for other in jobs}
+        need = job["need"] + sum(other.get("need", 0) for other in now if other.get("inside") not in files) - 10
+        return max(need, 0), max(job["cores"] + sum(other["cores"] for other in now if other.get("share")) - 4, 0) if job["share"] else 0
 
     for game in range(3000):
         jobs.clear()
@@ -422,7 +457,12 @@ def test_any_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -
                 jobs.remove(job)
             else:
                 before = [other for other in waiting if other["file"] < job["file"] and ready(other)]
+                short = [(other, lacks(other)) for other in waiting if other["file"] < job["file"] and other["command"] != "old" and not ready(other) and not gpu._before(other["file"], other)]
                 job["running"] = True
+                if short and not gpu._written(job.get("inside", "")):
+                    now = lacks(short[0][0])
+                    assert now[0] <= short[0][1][0] and now[1] <= short[0][1][1], (job, short[0], jobs)
+                    seen["behind"] += 1
                 now = [other for other in jobs if other["running"] and not other.get("script")]
                 assert sum(not other.get("share") for other in now) <= 1 and (len(now) == 1 or not any(other.get("alone") for other in now)), now
                 files = {str(other["file"]) for other in now}
@@ -431,13 +471,16 @@ def test_any_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -
                     assert ready(other) or gpu._written(job.get("inside", "")), (job, other, jobs)
                 seen["started"] += 1
     print(seen)
-    assert seen["started"] > 10_000 and seen["nested"] > 300 and seen["held"] > 300
+    assert seen["started"] > 10_000 and seen["nested"] > 300 and seen["held"] > 300 and seen["behind"] > 200
 
 
 def test_share_or_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gpu, "QUEUE", tmp_path)
     with pytest.raises(ValueError, match="cannot be alone"), gpu.turn("mine", share=True, alone=True):
         pass
+    for need in -5, float("nan"), float("inf"):
+        with pytest.raises(ValueError, match="cannot need"), gpu.turn("mine", need=need):
+            pass
     said = subprocess.run([sys.executable, "-m", "rigel", "run", "--share", "--alone", "--", "true"], capture_output=True, text=True, cwd=Path(__file__).parents[1])
     assert said.returncode == 2 and "give --share or --alone" in said.stderr
 
