@@ -1,7 +1,7 @@
 """Checks the queue of `rigel run` with harmless commands and a queue folder of its own: jobs that need the GPU run one after
 the other, those that do not run beside them, a killed job does not block the others, and stopping `rigel run` stops
 everything it has started. Also what rigel says where it cannot run, or cannot see who uses the GPU. Uses no GPU time, and
-does not look at who else does."""
+does not look at who else does, or at how many cores this Mac has and how busy they are."""
 
 import os
 import random
@@ -19,7 +19,7 @@ import pytest
 from rigel import gpu, memory
 from rigel.build import build
 
-RUN = "import signal, sys; from pathlib import Path; from rigel import gpu; signal.signal(signal.SIGINT, signal.default_int_handler); gpu.QUEUE, gpu.PATIENCE, gpu.EVERY, gpu.shares = Path(sys.argv[1]), 1, 0.3, lambda *_: {}; sys.exit(gpu.run(sys.argv[2:], need=0, quiet=0, share=False))"
+RUN = "import signal, sys; from pathlib import Path; from rigel import gpu; signal.signal(signal.SIGINT, signal.default_int_handler); gpu.QUEUE, gpu.PATIENCE, gpu.EVERY, gpu.shares, gpu.os.getloadavg, gpu.CORES = Path(sys.argv[1]), 1, 0.3, lambda *_: {}, lambda: (0, 0, 0), 4; sys.exit(gpu.run(sys.argv[2:], need=0, quiet=0, share=False))"
 SHARE, ALONE = RUN.replace("share=False", "share=True"), RUN.replace("share=False", "share=False, alone=True")
 # The same, but the command waits for the file "go" before it takes its place in the queue, just before it begins
 LATE = RUN.replace("sys.exit(", "import time; hold = gpu.hold; gpu.hold = lambda file: ((gpu.QUEUE / 'here').touch(), [time.sleep(0.02) for _ in iter((gpu.QUEUE / 'go').exists, True)], hold(file)); sys.exit(")
@@ -42,7 +42,7 @@ def ten(monkeypatch: pytest.MonkeyPatch) -> dict[int, tuple[int, int]]:
     return held
 
 
-TEN = "gpu.CORES = 4; gpu.memory.programs = lambda: {}; gpu.os.sysconf = lambda name: {'SC_PHYS_PAGES': 12 * 2**20, 'SC_PAGE_SIZE': 1024}[name]; gpu.os.environ.pop('RIGEL_MOST_GB', 0); gpu.os.getloadavg = lambda: (0, 0, 0); gpu.QUEUE,"  # the same for a job
+TEN = "gpu.memory.programs = lambda: {}; gpu.os.sysconf = lambda name: {'SC_PHYS_PAGES': 12 * 2**20, 'SC_PAGE_SIZE': 1024}[name]; gpu.os.environ.pop('RIGEL_MOST_GB', 0); gpu.QUEUE,"  # the same for a job
 
 
 def start(queue: Path, command: str, how: str = RUN) -> subprocess.Popen:
@@ -291,6 +291,20 @@ def test_room_for_an_earlier_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert "1 earlier job(s), first: old" in gpu.obstacles(put(5, **mine), mine)[0]
 
 
+def test_a_busy_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
+    """While far more threads want a core than there are, no job begins beside another one, except one that needs the GPU. A job that
+    is alone in the queue does not wait for that."""
+    monkeypatch.setattr(gpu, "QUEUE", tmp_path)
+    monkeypatch.setattr(gpu.os, "getloadavg", lambda: (9, 0, 0))
+    small, job = {"need": 0, "share": True, "cores": 1}, tmp_path / "5-1.json"
+    assert gpu.obstacles(job, small) == []
+    gpu._write(tmp_path / "1-1.json", small | {"command": "", "since": 0, "running": True, "held": [gpu._me()]})
+    assert gpu.obstacles(job, small) == ["processor cores: 9 threads want one"]
+    assert gpu.obstacles(job, small | {"share": False}) == []
+    monkeypatch.setattr(gpu.os, "getloadavg", lambda: (8, 0, 0))
+    assert gpu.obstacles(job, small) == []
+
+
 def test_only_the_first_keeps_its_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ten: dict) -> None:
     """Three jobs wait for processor cores. Only what the first one needs is kept, so a later job for the GPU can run beside the one
     that has the cores. A job that can start at once counts, too, wherever it stands in line."""
@@ -492,7 +506,7 @@ def test_many_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rng, log, here, one = random.Random(2), tmp_path / "log", tmp_path / "here", tmp_path / "gpu"
     here.mkdir()
     look = f"[ $(ls {here} | wc -l) = 1 ] || echo clash >> {log}"
-    commands = {SHARE: f"mkdir {here}/$$; [ $(ls {here} | wc -l) = 1 ] || echo beside >> {log}; ls {here} | grep -q alone && echo clash >> {log}; sleep 0.0$(($$ % 9)); rmdir {here}/$$",
+    commands = {SHARE: f"mkdir {here}/$$; [ $(ls {here} | wc -l) = 1 ] || echo beside >> {log}; ls {here} | grep -q alone && echo clash >> {log}; sleep 0.$(($$ % 9)); rmdir {here}/$$",
                 RUN: f"mkdir {one} 2>/dev/null || echo clash >> {log}; mkdir {here}/$$; ls {here} | grep -q alone && echo clash >> {log}; sleep 0.0$(($$ % 9)); rmdir {here}/$$ {one}",
                 ALONE: f"mkdir {here}/alone$$; {look}; sleep 0.0$(($$ % 9)); {look}; rmdir {here}/alone$$"}
     jobs, killed, started = [], 0, time.monotonic()
