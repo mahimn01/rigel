@@ -1,22 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="212" viewBox="0 0 720 212" role="img" aria-labelledby="t"
      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
-  <title id="t">Seconds to write 32 texts of 512 tokens each: rigel 5.8, mlx-lm 8.9, oMLX 15.2, llama.cpp 15.5, vllm-metal 17.3</title>
+  <title id="t">Seconds to write 32 texts of 512 tokens each: rigel 5.5, mlx-lm 8.8, oMLX 15.1, llama.cpp 15.5, vllm-metal 17.2</title>
   <text x="0" y="18" font-size="16" font-weight="600" fill="#1f2328">Seconds to write 32 texts of 512 tokens each</text>
   <text x="0" y="40" font-size="13" fill="#59636e">Shorter is better. M1 Max, Qwen3.5-0.8B in float16, with the fastest settings I found.</text>
   <text x="78.1" y="76.04" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">rigel</text>
-  <path d="M90 62H265.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#257de0"/>
-  <text x="279.6" y="76.04" font-size="14" fill="#1f2328" font-weight="600">5.8</text>
+  <path d="M90 62H257.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#257de0"/>
+  <text x="271.3" y="76.04" font-size="14" fill="#1f2328" font-weight="600">5.5</text>
   <text x="78.1" y="106.04" font-size="14" text-anchor="end" fill="#1f2328">mlx-lm</text>
-  <path d="M90 92H361.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
-  <text x="375.7" y="106.04" font-size="14" fill="#1f2328">8.9</text>
+  <path d="M90 92H360.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
+  <text x="374.2" y="106.04" font-size="14" fill="#1f2328">8.8</text>
   <text x="78.1" y="136.04" font-size="14" text-anchor="end" fill="#1f2328">oMLX</text>
-  <path d="M90 122H557.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
-  <text x="571" y="136.04" font-size="14" fill="#1f2328">15.2</text>
+  <path d="M90 122H556.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
+  <text x="570.6" y="136.04" font-size="14" fill="#1f2328">15.1</text>
   <text x="78.1" y="166.04" font-size="14" text-anchor="end" fill="#1f2328">llama.cpp</text>
-  <path d="M90 152H566.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
-  <text x="580.3" y="166.04" font-size="14" fill="#1f2328">15.5</text>
+  <path d="M90 152H569.3a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
+  <text x="583.1" y="166.04" font-size="14" fill="#1f2328">15.5</text>
   <text x="78.1" y="196.04" font-size="14" text-anchor="end" fill="#1f2328">vllm-metal</text>
   <path d="M90 182H622.3a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4H90z" fill="#afb8c1"/>
-  <text x="636.1" y="196.04" font-size="14" fill="#1f2328">17.3</text>
+  <text x="636.1" y="196.04" font-size="14" fill="#1f2328">17.2</text>
   <path d="M90.5 56V206" stroke="#d1d9e0" stroke-width="1"/>
 </svg>
