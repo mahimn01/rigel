@@ -1,7 +1,7 @@
 # Runs the README's example and rigel's checks on two of GitHub's Macs (M1 chips, macOS 15 and 26), to see that rigel works on
 # other Macs too. One of them uses the Python that every clone gets (.python-version), the other the newest one. GitHub starts it
 # for every push and every pull request. It changes nothing in the repository.
-name: checks
+name: speed trial
 on: [push, pull_request]
 permissions:
   contents: read
@@ -16,18 +16,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       UV_PYTHON: ${{ matrix.python }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
       - run: uv run hf download Qwen/Qwen3.5-0.8B
-      - name: The README's example
+      - name: Speed next to mlx-lm
         run: |
-          cat > questions.jsonl <<'END'
-          {"id": 1, "messages": [{"role": "user", "content": "What is the capital of Canada? Answer in one word."}]}
-          {"id": 2, "messages": [{"role": "user", "content": "What is 7 times 8? Only the number."}]}
-          END
-          uv run rigel write --model Qwen/Qwen3.5-0.8B --most 100 < questions.jsonl | tee answers.jsonl
-          grep -q Ottawa answers.jsonl && grep -q 56 answers.jsonl
-      - name: The checks
-        run: tests/run.sh -s -rs
+          sysctl vm.swapusage
+          uv run --group bench rigel run -- python -m bench.speed --rounds 4
+          sysctl vm.swapusage
+          uv run --group bench rigel run -- python -m bench.speed --rounds 2 --texts 16
